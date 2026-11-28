@@ -15,8 +15,8 @@ This foundation uses local, single-owner pairing. It does not implement Feature 
 | `pi-baobab/src/extension.ts` | Register Pi commands for pairing, status, candidate generation, cancellation, and disable. Read the active visible branch. Register a temporary local provider only for an explicit candidate command. |
 | `server/src/routes/piSessions.ts` | Register, approve, authorize, expire, revoke, and stream one local session pair. Keep pairing records, token hashes, snapshots, candidate state, and subscribers in memory. |
 | `src/api/piSessions.ts` | Claim a code and use scoped capabilities in authorization headers. Read snapshots, candidate events, and fetch-based server-sent events (SSE). |
-| `src/store/usePiSessionStore.ts` | Keep capabilities, the current snapshot, and candidate output in memory only. Reject snapshots or candidates from another pair, branch, epoch, or sequence. |
-| `src/components/pi/PiSessionPanel.tsx` | Show consent, the read-only snapshot, and candidate states. Renew the browser lease, reconnect, cancel candidates, and revoke. |
+| `src/store/usePiSessionStore.ts` | Keep capabilities, the current snapshot, the current candidate set, and branch output in memory only. Reject events from another pair, source, set, branch, epoch, or sequence. |
+| `src/components/pi/PiSessionPanel.tsx` | Show consent, the read-only snapshot, and branch states. Renew the browser lease, reconnect, cancel one branch, stop all branches, and revoke. |
 | `src/components/layout/MainLayout.tsx` and `src/components/layout/Sidebar.tsx` | Make the panel available from the landing page without creating a Baobab conversation. |
 
 ## Install and start
@@ -86,9 +86,9 @@ Every capability is sent in an Authorization header. Pairing codes are sent in a
 | `POST /sessions/snapshot` | Pi bridge capability | Replace the current full snapshot. |
 | `GET /sessions/snapshot` | Browser capability | Read the current snapshot. A new pair can return no snapshot yet. |
 | `GET /sessions/stream` | Browser capability | Receive snapshots, candidate events, and revocation over SSE. |
-| `POST /sessions/candidates/events` | Pi bridge capability | Start, stream, and finish one bounded candidate for the exact current branch. |
-| `POST /sessions/candidates/status` | Pi bridge capability | Read the candidate state so Pi can stop a cancelled stream. |
-| `POST /sessions/candidates/cancel` | Browser capability | Cancel the current candidate for this pair. |
+| `POST /sessions/candidates/events` | Pi bridge capability | Start, stream, and finish a branch in the exact current candidate set. |
+| `POST /sessions/candidates/status` | Pi bridge capability | Read set and branch states so Pi can observe branch or whole-set cancellation. |
+| `POST /sessions/candidates/cancel` | Browser capability | Cancel one branch or stop the whole set. Limited to 12 requests per minute per peer. |
 | `POST /sessions/revoke` | Pi bridge or browser capability | Revoke the pair and clear its snapshot and subscribers. |
 
 All routes reject an unsupported Host. Browser requests also pass the configured CORS policy. These checks do not replace the bearer capability. Routes that expose session content require an active browser capability. Routes that change or submit Pi session state require the exact Pi bridge capability.
@@ -132,46 +132,55 @@ Ordinary Pi behavior does not depend on Baobab. When no pair exists, the extensi
 
 The panel opens from the Baobab sidebar, including on the landing page. Opening it does not create a conversation or send a model request. It occupies the right-hand detail column. The main conversation stays interactive in the remaining width. Closing it cancels a submitted code if a claim is pending. It revokes the active pair and clears the local view.
 
-## Local candidate generation
+## Local candidate sets
 
-The candidate command runs only in an approved, connected Pi pair. Pi must be idle. The command starts one candidate from the last visible entry in the current active branch.
-
-Use this command in Pi:
+Run this command only in an approved, connected Pi pair while Pi is idle:
 
 ~~~text
 /baobab candidate http://127.0.0.1:9931 google/gemma-2b 32
+/baobab candidate http://127.0.0.1:9931 google/gemma-2b 32 --branches 2
 ~~~
 
-The arguments are the loopback server root URL, exact model ID, and output-token limit. The extension uses one fixed candidate instruction. The server must have exactly one model in its /v1/models list, and the list must contain the selected ID. The command reads the active context size from GET /props. The output-token limit must be 1 through 128.
+The first command keeps the single-candidate default. The optional --branches 2 creates one set with two candidate branches. The URL is the local server root, the model ID must match the single model in /v1/models, and the token value is a requested output limit for each branch. Each value is 1–128. The set may request at most 256 output tokens total. This is a requested limit. It is not a count of tokens that the model actually generated.
 
-The command registers the namespaced provider baobab-local-llama-candidate only after the user starts the command and the pair is approved. It uses the installed Pi provider API with the openai-completions interface. It refuses to replace a provider with that ID. It does not change Pi's active model, user settings, or session. It uses Pi's modelRegistry.streamSimple() with no tools and a fetch function that rejects redirects and requests outside the selected loopback origin. Discovery, template, tokenization, and model requests share this boundary. It does not persist the provider catalog. It removes the temporary provider after the request only when the public registered configuration still has the reference captured at registration and the user did not select the provider. A catalog refresh may rebuild the composed provider object. The registered configuration reference stays stable across that refresh and changes if another extension replaces the registration. Later use is an explicit Pi model choice, not an automatic candidate request.
+Pi captures one copy of the current visible snapshot at set creation. Both branches use that same snapshot, base entry, and snapshot sequence. Pi does not reread or change the source before it starts Branch 2. The context is visible user and assistant text plus the fixed candidate instruction. Structural filtering omits system and tool metadata. It cannot remove paths, credentials, or secrets that appear in visible text. The local model may repeat those values. This slice does not preserve full Pi context and does not complete PI-004.
 
-The command reads the visible snapshot that the owner approved for this pair. It includes only visible user and assistant text plus the fixed candidate instruction. This text may contain paths, credentials, or secrets. Structural filtering omits system and tool metadata. It cannot remove sensitive values from visible text. The local model may repeat sensitive text in its output. The output is model output, not a hidden reasoning trace. It is not written to the Pi session and cannot execute tools. This text-only candidate does not preserve the full Pi context and does not complete PI-004.
+Pi checks the exact local model, reads the server context from /props, applies the server template, and tokenizes the rendered prompt. The prompt must fit the reported context with the requested output limit. Each route uses a three-second timeout. If any required route fails, Pi sends no completion request. Pi uses the public modelRegistry.streamSimple() API with no tools and a loopback-only, no-redirect fetch. Pi registers the temporary provider only after an explicit candidate command. It does not replace another provider, change the active Pi model, or persist the provider catalog. Cleanup uses the registered provider configuration identity so a normal catalog refresh does not retain an unowned provider. A model listing does not prove context serialization, tool, continuation, or restoration support.
 
-Before inference, Pi checks the exact model ID with GET /v1/models. The first slice requires one served model. It reads n_ctx from GET /props. It sends the candidate message to POST /apply-template and the returned prompt to POST /tokenize. The token count plus the output-token limit must fit within the server context size. These route checks use three-second timeouts. The candidate has a 120-second total limit. See the llama.cpp server API documentation at https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md. The installed server build must pass each route check. If a route is unavailable, Pi stops before inference.
+### Branch and set controls
 
-One bounded candidate run on the exact local F16 build completed one candidate generation with one output token after model discovery, `/props`, `/apply-template`, and `/tokenize` checks. This proves those route calls for that request only. The overall runner later failed in cancellation-limit prefill; no full candidate run passed. This does not establish general route compatibility, native Gemma serialization, parity, or quality. A separate synthetic fixture observed client-abort behavior, but real llama.cpp cancellation remains unverified. If a required route is unavailable or returns invalid data, Pi reports a capability error and sends no chat completion request. Pi does not infer context, tool, reasoning, continuation, or restoration support from `/v1/models`. The [llama.cpp server API documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) lists these routes.
+The panel shows each branch separately. Cancel branch N cancels only that branch. If another branch is queued, Pi starts it after the active provider request has stopped and cleanup has finished. Cancelling a queued branch removes only that branch. If cancellation races with Pi's queued-branch start request, Pi rechecks set status and keeps the completed sibling unchanged.
 
-The server keeps one candidate per pair in process memory. Each event binds to pairingId, bridgeId, sessionId, pairEpoch, candidateId, candidate generation, baseEntryId, snapshotSequence, and an increasing sequence number. A generation starts at one and increases for each candidate in the pair. Failed starts can leave gaps when Pi advances its local generation but the server cannot store the terminal fallback. The server accepts only a generation greater than its high-water mark. A pending event uses sequence zero. Every later event uses the next number. Streaming events carry text deltas. Replay events carry the current full candidate. Terminal events carry no new text. The server and browser reject retired generations. The browser accepts a higher pending generation after a gap. A new SSE attempt ignores callbacks from an older stream attempt. Error codes are endpoint_unavailable, model_unavailable, context_limit, capability_unavailable, provider_error, output_limit, request_timeout, stale_session, and user_cancelled. Codes do not contain prompt text or raw server messages.
+In Pi, /baobab cancel stops the whole candidate set. The panel action Stop all candidates has the same behavior. The active branch stops, every queued branch becomes cancelled, and no later request starts. Candidate text remains in memory until the original 240-second set deadline or an earlier source/session/pair invalidation. The server clears text on the next 10-second sweep or the first status, event, or stream request after that deadline. It then publishes terminal branch records with an output-expired marker. Revoke, disable, or pair expiry also clears the set.
 
-| Candidate limit | Value |
-|---|---:|
-| Active candidates per pair | 1 |
-| Candidate lifetime | 120 seconds |
-| Candidate prompt after template rendering | 512 KiB UTF-8 |
-| Output tokens | 1–128, selected by the user |
-| Candidate text | 64 KiB UTF-8 |
-| Candidate delta | 8 KiB UTF-8 |
-| Candidate events | 1,024, including start and terminal events |
-| Candidate status polling | 500 ms while a candidate is active |
-| Candidate starts | 6 per minute per local peer |
-| Candidate status requests | 180 per minute per local peer |
-| Candidate cancellation requests | 12 per minute per local peer |
-| Candidate cancellation tombstones | 256 in memory for up to 5 minutes |
+Revocation, disable, a Pi session or source-branch change, and a normal Pi turn invalidate the whole set. They cancel all active and queued branches, clear all candidate text, and reject late events. A new source or session requires a new set from its current approved snapshot.
 
-Pi stops the candidate when the owner cancels, changes the branch or session, starts a normal turn, disables the pair, or loses the pair lease. The server rejects late deltas. A new session requires fresh pairing and consent. Candidate output stays in memory. It does not change the canonical Pi snapshot or Baobab's saved conversation tree.
+### Identity, replay, and limits
 
-This first slice does not compare multiple candidates, edit a candidate, continue an accepted candidate, restore inference state, run tools, or transfer control to a teacher. These functions remain unverified.
+A set is bound to the exact pair, bridge, session, epoch, base entry, and snapshot sequence. It also has a random setId and a pair-scoped increasing setGeneration. Each branch has a distinct branchId and its own branchSequence. Branch 2 events do not advance or retire Branch 1. Pi merges status and POST acknowledgments by branch sequence; counters only advance, and old responses cannot clear a cancellation or terminal state. The store rejects events whose set or source identity is retired, rejects duplicate or older branch sequences, and never restores a terminal branch from a delayed event. A higher set generation retires the prior set; generation gaps are valid.
+
+| Limit | Per branch | Per set |
+|---|---:|---:|
+| Branch count | — | 1–2 |
+| Active provider requests | — | 1 |
+| Queued branches | — | 1 |
+| Duration | 120 seconds | 240 seconds from set creation; queue and setup time count |
+| Retained candidate text | 64 KiB UTF-8 | 128 KiB UTF-8 across branches |
+| Events | 1,024 including start and terminal events | 2,048 total |
+| Delta size | 8 KiB UTF-8 | — |
+| Requested output tokens | 1–128 | 256 maximum total |
+| Rendered prompt | 512 KiB UTF-8 | The one captured source snapshot is retained once |
+| Output retention | — | Candidate text clears on the first 10-second sweep or relevant request after the original set deadline; the deadline does not restart after Branch 1 |
+
+A branch timeout reports branch_timeout and can allow its sibling to proceed. A set timeout reports set_timeout, stops the active branch, cancels queued branches, and clears text at the set deadline. Branch states remain visible after text expires. Source or session change clears the set earlier. UTF-8 byte counts apply to generated text. These aggregate limits bound retained output and event processing. They do not estimate actual model token usage.
+
+Errors use fixed codes: endpoint_unavailable, model_unavailable, context_limit, capability_unavailable, provider_error, output_limit, request_timeout, branch_timeout, set_timeout, stale_session, and user_cancelled. Error codes do not contain prompt text, candidate output, or raw server messages.
+
+The existing server permits one active set per pair. It permits six branch starts and 180 status requests per minute per local peer. Browser branch-cancel and stop-all requests share the 12-per-minute cancellation limit. Terminal tombstones retain retired set IDs for up to five minutes.
+
+One bounded F16 request in an earlier runner attempt completed one generation with one output token after discovery, context, template, and tokenization checks. That full runner attempt later failed a separate rate-limit assertion. This does not establish general endpoint compatibility, Gemma prompt parity, model quality, or full FV-002 acceptance. Real llama.cpp cancellation remains unverified.
+
+The current two-branch implementation and updated functional runner are pending source review. The isolated API and app `npm run build` commands passed, and the strict Pi source-only typecheck passed with `--skipLibCheck`. The app build reported Vite dynamic-import and chunk-size warnings. No service, runner, fixture compilation, Pi session, browser, or model execution has run for this diff. The earlier browser pass used the committed single-candidate panel revision and does not verify these branch controls. Requirement counts remain unchanged. See SRS section 21.4 for compiler logs, cleanup, prior failures, and compatibility limits.
 
 ## Functional verification plan
 
@@ -261,40 +270,97 @@ Use isolated Pi settings, sessions, browser storage, and API data for functional
 ### Current verification summary — 2026-11-27
 
 - The API and app TypeScript builds passed. The Pi extension strict source-only typecheck passed against installed Pi 1.6.1 declarations with `--skipLibCheck`; the full dependency declaration check still reports errors inside installed dependency declarations.
-- The installed Pi 1.6.1 session-boundary runner passed its covered synthetic-data checks. The three full candidate runner attempts and three controls-only attempts failed overall. One candidate attempt completed an F16 generation with one output token before a later HTTP 429 rate-limit assertion failure. The separate API-only lifecycle check passed its bounded read-cancel, revoke, and denied-snapshot checks.
-- The latest isolated browser flow used actual Pi pairing, code entry, and consent. It observed zero pre-consent markers and the consented snapshot. Candidate 1 completed after the synthetic helper /candidate/release-first gate; this was not a product UI action. Candidate 2 was cancelled through the product Cancel control, the UI showed cancelled, and the synthetic fixture observed one transport abort. The product Revoke control cleared both markers. Claim status was not captured. This does not establish real llama.cpp cancellation, full context preservation, or full FV-002/PI-004/section 23.2 acceptance.
+- The installed Pi 1.6.1 session-boundary runner passed its covered synthetic-data checks. Four full candidate attempts failed overall. Attempt 4 completed one approved F16 generation. The llama-server log records 47 prompt-evaluation tokens and 1 output token. The runner then checked `text` on a live terminal SSE event, which does not carry cumulative branch text. Safe event metadata shows 32 Branch 2 streaming events, then completed sequence 34. The terminal-text assertion is invalid. This does not establish empty product output. The fixture abort assertion and later full-runner scenarios did not run. The runner now buffers sibling events during Branch 1 cancellation, collects Branch 2 streamed deltas from the queued raw `branchSequence`, and requires each next value to be exactly one greater. The reviewed `SyntheticStreamingOnly` mode passed one bounded no-model API/Pi/fixture run. It covered selected branch cancellation, sibling completion, failure, timeout, whole-set stop, endpoint rejection, redirects, disable, and revoke cases. It did not test the multi-branch browser UI, F16/model behavior, or full section 23.2 acceptance.
+- Controls-only attempts 1 through 4 failed overall. Attempt 5 passed the bounded API/Pi controls through final revoke, including status/ack monotonicity, queued cancellation and replay, the 410 retired-set rejection, budgets, rate limits, provider collision cleanup, disable, and revoke. No model server or inference ran. Candidate attempt 3 completed one F16 generation with one output token before a later HTTP 429 assertion failure. The separate API-only lifecycle check passed only its bounded read-cancel, revoke, and denied-snapshot checks.
+Four multi-branch product-panel attempts are recorded: r11 timed out after initial states; r14 attempt 2 reached Branch 1 Cancel and failed before Branch 2 streaming; r14 attempt 3 failed code transfer before consent; r15 attempt 4 failed the panel-mount precondition after the Pair action. The r15 attempt stopped before code generation/retrieval, consent, claim, snapshot, or candidate UI. A later opener diagnostic mounted the form but does not explain that locator-driven failure. The r16 multi-branch flow passed pairing, consent, connection, and snapshot checks, then failed when Branch 2 remained pending without an observed streaming state within the bounded action cell. No branch terminal, output-retention, Set 2, Stop all, or Revoke UI assertions ran; the cause is unknown. Two r17 partial attempts are recorded separately. E8 reached pairing through connected/snapshot and then timed out at the 12-minute driver deadline before Cell 6. Corrected98D passed syntax-only parsing, then its Cell 5 wait for Connected read-only timed out before connection/snapshot. Both had zero candidate starts and no observer trace; the causes are unknown. R19 later passed pairing code transfer and field fill but failed generically before approval/connection; the observer saw only unpaired and no requests, and no candidate/model ran. R20 then passed one pairing/claim/connection flow through the actual approval action and observed claim200, snapshot204, heartbeat204, stream200, and unpaired-to-connected store states. It did not start a candidate or model and does not explain the R19 failure. The first R21 driver setup attempt later expired before the browser cell was submitted; no product assertion or candidate action ran, so that attempt was an orchestration timeout, not a product failure. The app build and focused client SSE-consumer check passed separately; the latter used five synthetic fetches and 14 candidate events without contacting the server, API, Pi, or model. These client checks do not establish server-emitted SSE or product UI. The parser defect can interrupt a stream but is not proven to have caused attempt 2. The direct store check remains separate synthetic evidence. An app-only opener diagnostic passed the native button-to-form mount check; it does not explain the prior locator-driven failure. Real-model cancellation, full context, and complete FV-002/PI-004/section 23.2 remain unverified. See SRS section 21.4.
 - Section 21.4 of `pi-baobab/docs/SRS.md` records the exact run chronology, evidence, cleanup, and limits. Requirement totals remain 425, with 3 verified; no status promotion follows from this summary.
+- Compiler-only checks for this source passed: the isolated API `npm run build`, app `npm run build`, and strict Pi extension source typecheck all exited 0. All six compiled TypeScript files matched the reviewed source hashes. The app build reported three Vite dynamic-import warnings and one large-chunk warning. The API image uses Node 20; the earlier Node 22 cookie requirement and five audit advisories remain unresolved. No dependencies changed. That compiler phase started no service, functional runner, fixture, Pi session, browser, or model request. ControlsOnly attempt 5 later ran the actual Pi extension with the API and synthetic data, compiled the embedded fixture definition, and passed its bounded checks. It started no app, streaming fixture listener, or model server. Full-runner attempt 4 then used the approved F16 and failed the synthetic cancellation test on the live-terminal text assertion. The current multi-branch panel and full F16 acceptance remain unverified; the previous browser flow used the committed single-candidate panel revision. The app `npm run build` passed after the parser correction, with three dynamic-import warnings and one chunk-over-500-KiB warning. The focused parser consumer check also passed its selected synthetic cases. Neither result verifies server-emitted SSE or product UI. See SRS section 21.4 for logs, exits, cleanup, and limits.
 
-## Section 23.2 candidate functional checks
+## Section 23.2 candidate-set functional checks
 
-Use installed Pi 1.6.1, the existing converted F16 Gemma file, a loopback llama-server, and synthetic visible branch text. Use temporary Pi settings, session files, Baobab data, and browser state. Do not download, modify, or replace model files. Do not run training.
+Use installed Pi 1.6.1, temporary Pi configuration/session data, and a fresh loopback-only API/app project with a temporary DATA_DIR. Do not use production data, credentials, or the original mismatching GGUF. Use the accepted converted F16 file and generic template only for the separate model completion check. Do not add dependencies, engines, weights, or training work.
 
-Run the candidate functional check after the isolated API and app from the setup steps are healthy. Start a fresh task-owned Compose project so its in-memory rate limits and data volume are separate. The script requires at least 8 GiB of free system memory. It verifies the approved F16 SHA-256 `865C522D53F5E84C0A79B39789F43E829023F3D6DEA9D92F5DAD7451CBAC7E5A`. It starts CPU-only llama-server with one slot and a 512-token context. It limits output to 32 tokens. It uses the accepted generic base-text template with SHA-256 `AD5F8CB5867ACAB6983E73AA1E4CB14272D43ECF81F8B69B32A2483FEA15C05B`. The template checks provider transport and event flow. The run does not establish native Gemma serialization, quality, or performance. The script starts a temporary Pi RPC process and uses generated settings and a synthetic session. It starts loopback redirect and chat-stream fixtures. It does not contact an external redirect destination.
+The r16 attempt used helper r5 and driver r3. It passed the native Pair button/form gate, one-time code transfer, consent, connection, and two snapshot markers. Branch 1 was pending/streaming and Branch 2 was queued; the visible Branch 1 Cancel click returned. Branch 2 became pending, but the UI did not observe streaming before the 13.5-second action bound. The run stopped before branch terminal/output checks, Set 2, Stop all, and Revoke. The cause is unknown. The app-only opener diagnostic passed in a separate app-only check and did not explain the earlier r15 locator-driven failure. No full multi-branch UI flow or complete section 23.2 acceptance is established. The E8 r17 driver attempt reached pairing through snapshot but timed out before Cell 6. A separate corrected98D attempt passed syntax-only parsing, then timed out waiting for Connected read-only in Cell 5 after consent/approval. Neither started a candidate or installed the observer; neither has a branch/store/DOM trace. The causes are unknown. R19 then fetched/fill-accepted one pairing code, but ended at diagnostic_failed before approval/connection; its observer saw only unpaired and no request event. R20 subsequently passed Pair/form/code/consent/approval, claim/heartbeat/stream responses, and connected state, but no candidate/model started. It does not explain the R19 failure. R21 driver timeout occurred before source submission or browser-cell invocation; it provides no product UI result.
 
-The runner fills the candidate-start and cancellation limits. Pi's first candidate start is refused. The server cannot store its terminal fallback. The browser receives no event for generation one. The runner waits for the limit window to expire, then checks that Pi sends generation two and the server accepts it. This check uses a fresh isolated API process. It does not use the original mismatching GGUF.
+### Acceptance boundary and current coverage
 
-```powershell
-& 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -File .\pi-baobab\functional-tests\PiCandidateBoundary.ps1 `
-  -LlamaServerPath 'D:\llama.cpp\llama-server.exe' `
-  -ModelPath 'C:\Users\Akash\.codex\evidence\AGENT_gemma-2b-f16.gguf' `
-  -ChatTemplatePath 'C:\Users\Akash\.codex\evidence\AGENT_pi-baobab-gemma2b-base-text_REVIEW.jinja'
-```
+The shared runner and synthetic store source below define the target acceptance boundary for this slice. The direct synthetic store check and focused client parser-consumer check passed within their separate scopes. The r16 multi-branch product-panel attempt did not pass: it stopped after Branch 2 pending without observing Branch 2 streaming. It did not reach terminal/output retention, Set 2, Stop all, or Revoke checks. The separate app-only opener diagnostic passed the button-to-form mount check but did not explain the earlier r15 locator-driven failure. Passing selected checks does not complete section 23.2 or full FV-002. The E8 r17 attempt timed out before Cell 6, and corrected98D timed out at the Cell 5 connection wait. Neither started a candidate or produced an observer trace. They add no branch acceptance evidence. R19 produced pairing-stage telemetry only and no candidate/branch result. R20 passed the pairing/claim/connection boundary only; no candidate or branch behavior was tested. Full section 23.2 remains incomplete. The first R21 driver attempt timed out before the browser cell was invoked; that specific attempt is not product evidence.
+R21 reader-r4 update (2026-11-28): the separate cell passed actual pairing, code transfer, consent, approval, and connected-state checks. Claim, snapshot, heartbeat, and stream requests returned 200/204/204/200. Candidate start returned HTTP 200, but the store and DOM showed no initial set/branch state before the 18,849 ms bounded wait ended. No Cancel, sibling, Set 2, Stop all, or Revoke assertion ran; cause unknown. This is partial diagnostic evidence and does not establish candidate acceptance or complete section 23.2.
 
-The generation-gap scenario keeps a separate candidate completion check against the approved F16 Gemma file. Browser and Pi cancellation use a bounded synthetic chat-stream fixture through the actual Pi provider and Baobab API. The fixture sends OpenAI-compatible streamed chat chunks and waits for cancellation. The runner checks that the provider request aborts before natural completion. This verifies cancellation handling and command ownership. It does not verify llama.cpp cancellation or model behavior.
+R22-r2 partial result (2026-11-28): actual pairing/claim/connection passed, the reviewed marker and idle-snapshot gate passed, and store plus DOM showed set generation 1 active with Branch 1 pending and Branch 2 queued. Candidate start returned HTTP 200 and the Pi RPC returned, but helper 6 stopped on unknown_notification before a provider request or stream. Because helper 6 treats every notification as a warning without severity and the notification text was not retained, the specific cause is unknown; this is not proof of a candidate-precondition failure. No Cancel, sibling streaming/terminal/output, second-set, Stop all, or Revoke UI assertion ran. The diagnostic cleaned up all task resources; full section 23.2 remains incomplete.
 
-The script checks actual Pi provider streaming, refused-start recovery, unchanged session state, normal extension commands, browser and Pi cancellation, duplicate-command completion ownership, unavailable endpoints, discovery/template/completion redirect rejection, generation replay ordering, cancellation rate limits, and revoke. A temporary Pi extension uses public registry APIs to check config identity across refresh and replacement. It checks that candidate cleanup removes its registration and that a conflicting provider stays registered until its owner removes it. The runner also records bounded RPC and candidate-state metadata. It does not save RPC IDs, notification text, prompt text, or candidate output in that metadata. It records only enumerated codes for known static extension warnings. It renews the test browser lease during waits and SSE reads. It waits for Pi cleanup after completed and error events, then reconnects the authenticated browser SSE and checks that replay retains the terminal state. It writes sanitized `pre-cleanup.json` before teardown and `result.json` after cleanup. The record separates scenario failures from cleanup failures. It records task-owned process inventories and external evidence. A failure preserves the temporary fixture for inspection. The runner uses a direct SSE subscriber and revokes its test pair when it exits.
+R23 scoped result (2026-11-28): the isolated synthetic flow passed the actual Branch 1 Cancel action, Branch 1 cancelled status, Branch 2 completed status, and presence of both nonempty-output regions. Fixture metrics were initially one request/one active, then two requests/one completion/one abort/zero failures. Branch 2 streaming was observed only by the store subscription; the DOM sampler and cell poll did not observe it, so visible incremental streaming remains unverified. The run observed info notifications pairing_active_info and candidate_branch_ready_info with no warnings. This does not explain or resolve the separate R22 unknown_notification result. No Stop all, Revoke, second set, model, or full section 23.2 acceptance was tested.
 
-The controls-only mode uses actual Pi 1.6.1 and temporary API data. It does not start llama-server or load a model. It checks cancellation limits, failed terminal tombstones, generation high-water recovery, replay, and candidate-provider collision cleanup. All three controls-only attempts failed overall: attempt 1 stopped before API startup because the Docker Linux engine pipe was unavailable; attempt 2 reached cancellation/replay and provider-collision checks, then failed during final revoke with an operation-cancelled exception; attempt 3 reached provider collision, then failed because a pending stream read did not stop after the stream closed. The causes remain unestablished. A separate API-only lifecycle run passed only its bounded read-cancellation, revoke, and denied-snapshot checks. This is not a controls-only pass and does not verify candidate inference or the panel. See SRS section 21.4 for the chronology.
+### Shared runner scope
 
-All three full candidate runner attempts failed overall. Attempt 1 failed in its result writer; its server log records one task with 47 prompt-evaluation tokens and one output token, but no candidate assertion is accepted from that run. Attempt 2 timed out in browser-cancellation after its earlier generation-gap scenario returned without a retained per-candidate event. Attempt 3 completed one F16 generation with one output token and passed its generation-gap and other bounded partial scenarios, then failed when cancellation-limit prefill expected HTTP 204 and received 429. No full candidate runner passed. The second fixture preflight passed normal three-delta streaming, early client abort, malformed and over-limit request rejection, and fixture cleanup. The latest product-panel flow separately verified cancellation against that synthetic fixture. These fixture results do not verify real llama.cpp cancellation or model behavior.
+The runner uses actual Pi 1.6.1 commands and API routes with synthetic branch text. Its loopback fixture provides deterministic provider failure, cancellation, whole-set stop, and timeout behavior. The runner also keeps one separate bounded F16 completion scenario. It records safe candidate state, branch index, set generation, branch sequence, enumerated warnings, and cleanup records. It does not record pairing codes, bearer capabilities, RPC IDs, prompt text, output text, or raw notification text.
 
-### Separate browser and store checks
+The full runner checks:
 
-The PowerShell runner checks API/SSE events. It does not mount the React store. Use a separate temporary Pi session and an isolated Traycer browser profile for panel checks. Pair the session in the browser. Keep the browser as the only SSE subscriber while you run a candidate from Pi. Check the pending, streaming, completed, cancelled, and error states. Reconnect the stream and check that it restores only the current candidate.
+- Both branches use the same pair, session, epoch, base entry, and snapshot sequence. One F16 candidate completion uses the existing approved model and generic template; it checks one request path only.
+- A synthetic Branch 1 cancellation followed by Branch 2 completion. It observes the provider request abort before natural completion.
+- A synthetic Branch 1 provider failure followed by Branch 2 completion.
+- A queued-branch cancellation after its sibling completes. The set keeps the completed sibling and rejects the cancelled branch start.
+- A deterministic source-state race probe applies a delayed status response after a newer POST acknowledgment, then applies a delayed acknowledgment after branch cancellation and terminal status. It checks monotonic sequences/counters and sticky cancellation/terminal state through the same exported merge helpers used by the extension.
+- Pi /baobab cancel while one branch is active and one is queued. It verifies that the queued provider request never starts.
+- Disable the paired Pi session while a branch is active and its sibling is queued. Verify the active transport aborts, queued work does not start, and the old browser capability cannot read the snapshot. Controls-only API scenarios also cover source-snapshot replacement and revoke.
+- Branch and set timeout behavior with a held synthetic stream. Branch 1 must report branch_timeout and allow its sibling to start. The set deadline must later report set_timeout and stop all work.
+- A set-wide timeout or aggregate failure must make every branch terminal before the set enters its error state. The runner checks both branch records and expired text through the active SSE stream. The store scenario applies an active-plus-queued set-timeout sequence and rejects delayed replay without reconnect.
+- Unavailable endpoint, model-discovery/template/completion redirect rejection, no tool calls, no Pi writeback, provider ownership across refresh/replacement, rejected duplicate commands, and an unchanged Pi session file and snapshot.
+- Cleanup barriers and authenticated SSE replay after terminal states.
 
-Use the built-in Traycer browser on the isolated Baobab app page to verify the browser store's generation-gap recovery. Close the Pi session panel first so its session effect is not mounted. This synthetic state check does not call the API or persist data. The store begins at generation zero. No event is sent for the failed generation one start. It accepts generation two. It ignores a delayed generation one delta. A replay for generation two restores the current state. The `finally` block always clears the synthetic pairing, including when an assertion fails.
+The controls-only runner checks set and branch identity, queued-branch cancellation both during a sibling and after sibling completion, active-plus-queued error terminal publication, stop-all cancellation, delayed set/branch replay rejection, source snapshot replacement and output clearing, revoke, 256 requested-token validation, 128 KiB aggregate output, 1,024 per-branch events, and 2,048 total events. The same Pi runner source includes the deterministic status/ack race probe. These checks use no llama-server and load no model. They preserve production limits and assert the intended rate-limit rejection.
 
-```javascript
+### Container compiler commands and functional commands
+
+The API and app development images were prepared in a unique Compose project. The actual API and app compiler commands ran sequentially in temporary containers. Both returned exit code zero. The Pi source-only check also returned exit code zero against installed Pi declarations. These compiler results do not verify runtime behavior or section 23.2 acceptance. The exact logs, exits, and cleanup record are in SRS section 21.4.
+
+Ensure the API and app development images exist. The app dev image installs dependencies and copies source. The API dev image also creates `/data`. Neither image build runs `npm run build`. Use the isolated project and temporary override created in the setup steps above. Do not pull images. If an image is missing, use the approved existing-project Docker build setup.
+
+~~~powershell
+docker compose --project-name $composeProject -f docker-compose.yml -f $composeOverride build api
+if ($LASTEXITCODE -ne 0) { throw 'The API build failed.' }
+docker compose --project-name $composeProject -f docker-compose.yml -f $composeOverride build app
+if ($LASTEXITCODE -ne 0) { throw 'The app build failed.' }
+~~~
+
+Run the actual API TypeScript build inside the isolated API container. Then run the app TypeScript and Vite build inside the isolated app container. Each command must finish with exit code 0 before the next command starts. These commands do not use host Node or npm:
+
+~~~powershell
+docker compose --project-name $composeProject -f docker-compose.yml -f $composeOverride run --rm --no-deps --pull never -T api npm run build
+if ($LASTEXITCODE -ne 0) { throw 'The API TypeScript build failed.' }
+docker compose --project-name $composeProject -f docker-compose.yml -f $composeOverride run --rm --no-deps --pull never -T app npm run build
+if ($LASTEXITCODE -ne 0) { throw 'The app TypeScript/Vite build failed.' }
+~~~
+
+Typecheck the Pi extension against the installed Pi declarations with the existing app-image compiler. This command does not pull, use the network, write to the image, or install packages:
+
+~~~powershell
+$repoRoot = (Get-Location).Path
+$piModules = Join-Path $env:USERPROFILE 'node_modules'
+$appImage = 'baobab-pi-23-2-build-agent-20261126-app:latest'
+docker run --rm --pull=never --network=none --read-only --mount "type=bind,source=$repoRoot\pi-baobab,target=/workspace/pi-baobab,readonly" --mount "type=bind,source=$piModules,target=/node_modules,readonly" --workdir /app $appImage /app/node_modules/.bin/tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext --resolveJsonModule --skipLibCheck --types node --typeRoots /node_modules/@types /workspace/pi-baobab/src/extension.ts
+~~~
+
+After the reviewed isolated API/app is healthy, run either the controls-only synthetic runner or the full bounded F16 runner:
+
+~~~powershell
+& 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -File .\pi-baobab\functional-tests\PiCandidateBoundary.ps1 -ControlsOnly
+~~~
+
+ControlsOnly attempt 4 ran on runner SHA-256 `1D6FC222FBE899D80D808BE291ECA58347F92A76ECDE96C034BAE11B2E73CB8D` and failed because the terminal-set tombstone returned HTTP 410 `candidate_set_retired` while the assertion expected 409. Attempt 5 ran the corrected assertion and passed the bounded ControlsOnly scenarios through final revoke. It used the existing API image, temporary API data, actual Pi 1.6.1, and synthetic state. It did not start the app or a model server. Section 21.4 records its exact scenarios, logs, and cleanup. These results do not verify full multi-branch panel behavior, model behavior, real llama.cpp cancellation, or full section 23.2 acceptance.
+
+~~~powershell
+& 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -File .\pi-baobab\functional-tests\PiCandidateBoundary.ps1 -LlamaServerPath 'D:\llama.cpp\llama-server.exe' -ModelPath 'C:\Users\Akash\.codex\evidence\AGENT_gemma-2b-f16.gguf' -ChatTemplatePath 'C:\Users\Akash\.codex\evidence\AGENT_pi-baobab-gemma2b-base-text_REVIEW.jinja'
+~~~
+
+The full runner uses CPU-only llama-server with one slot, context 512, at most 32 requested output tokens per branch, and a 15-minute overall deadline. It verifies the approved F16 SHA-256 865C522D53F5E84C0A79B39789F43E829023F3D6DEA9D92F5DAD7451CBAC7E5A and generic template SHA-256 AD5F8CB5867ACAB6983E73AA1E4CB14272D43ECF81F8B69B32A2483FEA15C05B. It does not use the original mismatching GGUF. A short completion does not establish quality, native Gemma prompt parity, or full FV-002.
+
+### Synthetic browser-store check source
+
+Use this separate in-memory check with the Pi session panel closed in the built-in isolated browser. It makes no API or model request. It checks sibling event ordering, branch cancellation, stale branch replay, retired-set replay, whole-set stop, and cleanup. Return only the fixed booleans.
+
+~~~javascript
 async () => {
   const { usePiSessionStore } = await import('/baobab/src/store/usePiSessionStore.ts');
   const store = usePiSessionStore;
@@ -307,6 +373,27 @@ async () => {
     pairEpoch: 'synthetic-epoch',
     scope: 'visible-branch-and-turn-text',
   };
+  const common = {
+    type: 'candidate',
+    pairingId: claim.pairingId,
+    bridgeId: claim.bridgeId,
+    sessionId: claim.sessionId,
+    pairEpoch: claim.pairEpoch,
+    baseEntryId: 'base-entry',
+    snapshotSequence: 7,
+    branchCount: 2,
+    setState: 'active',
+    setStopRequested: false,
+    outputExpired: false,
+    modelId: 'synthetic-model',
+    requestedTokensPerBranch: 16,
+    requestedTokensTotal: 32,
+  };
+  const event = (setId, setGeneration, branchId, branchIndex, branchSequence, state, extra = {}) => ({
+    ...common, setId, setGeneration, branchId, branchIndex, branchSequence, state,
+    cancelRequested: false, ...extra,
+  });
+  let result;
   try {
     store.getState().setPairing(claim);
     store.getState().setSnapshot({
@@ -320,56 +407,83 @@ async () => {
       entryCount: 1,
       entries: [{ id: 'base-entry', parentId: null, role: 'user', text: 'Synthetic visible text.' }],
     });
-    const base = {
-      type: 'candidate',
-      pairingId: claim.pairingId,
-      bridgeId: claim.bridgeId,
-      sessionId: claim.sessionId,
-      pairEpoch: claim.pairEpoch,
-      baseEntryId: 'base-entry',
-      snapshotSequence: 7,
-      modelId: 'synthetic-model',
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-one', 0, 0, 'pending'));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-two', 1, 0, 'queued'));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-one', 0, 1, 'streaming', { delta: 'kept' }));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-one', 0, 2, 'streaming', { cancelRequested: true }));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-one', 0, 3, 'cancelled', { errorCode: 'user_cancelled' }));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-two', 1, 1, 'pending'));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-two', 1, 2, 'streaming', { delta: 'sibling' }));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-two', 1, 3, 'completed'));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-one', 0, 4, 'streaming', { replay: true, text: 'late' }));
+    const cancelledSet = store.getState().candidateSet;
+    const branchIsolation = cancelledSet?.branches[0]?.state === 'cancelled' &&
+      cancelledSet.branches[0].text === 'kept' &&
+      cancelledSet.branches[1]?.state === 'completed' &&
+      cancelledSet.branches[1].text === 'sibling';
+    const staleBranchReplayIgnored = cancelledSet?.branches[0]?.state === 'cancelled' &&
+      cancelledSet.branches[0].text === 'kept';
+    store.getState().setCandidateEvent(event('set-two', 3, 'branch-three', 0, 0, 'pending'));
+    store.getState().setCandidateEvent(event('set-two', 3, 'branch-four', 1, 0, 'queued'));
+    store.getState().setCandidateEvent(event('set-two', 3, 'branch-three', 0, 1, 'streaming', { delta: 'temporary' }));
+    store.getState().setCandidateEvent(event('set-two', 3, 'branch-three', 0, 2, 'streaming', {
+      setState: 'stopping', setStopRequested: true, cancelRequested: true,
+    }));
+    store.getState().setCandidateEvent(event('set-two', 3, 'branch-four', 1, 1, 'cancelled', {
+      setState: 'stopping', setStopRequested: true, errorCode: 'user_cancelled',
+    }));
+    store.getState().setCandidateEvent(event('set-two', 3, 'branch-three', 0, 3, 'cancelled', {
+      setState: 'stopped', setStopRequested: true, errorCode: 'user_cancelled',
+    }));
+    store.getState().setCandidateEvent(event('set-two', 3, 'branch-three', 0, 3, 'cancelled', {
+      setState: 'stopped', setStopRequested: true, outputExpired: true, replay: true, text: '', errorCode: 'user_cancelled',
+    }));
+    store.getState().setCandidateEvent(event('set-two', 3, 'branch-four', 1, 1, 'cancelled', {
+      setState: 'stopped', setStopRequested: true, outputExpired: true, replay: true, text: '', errorCode: 'user_cancelled',
+    }));
+    const stoppedSet = store.getState().candidateSet;
+    store.getState().setCandidateEvent(event('set-three', 4, 'branch-five', 0, 0, 'pending'));
+    store.getState().setCandidateEvent(event('set-three', 4, 'branch-six', 1, 0, 'queued'));
+    store.getState().setCandidateEvent(event('set-three', 4, 'branch-five', 0, 1, 'streaming', { delta: 'timed output' }));
+    store.getState().setCandidateEvent(event('set-three', 4, 'branch-five', 0, 2, 'error', {
+      setState: 'stopping', setStopRequested: true, errorCode: 'set_timeout',
+    }));
+    store.getState().setCandidateEvent(event('set-three', 4, 'branch-six', 1, 1, 'cancelled', {
+      setState: 'error', setStopRequested: true, errorCode: 'set_timeout',
+    }));
+    store.getState().setCandidateEvent(event('set-three', 4, 'branch-five', 0, 2, 'error', {
+      setState: 'error', setStopRequested: true, outputExpired: true, replay: true, text: '', errorCode: 'set_timeout',
+    }));
+    store.getState().setCandidateEvent(event('set-three', 4, 'branch-six', 1, 1, 'cancelled', {
+      setState: 'error', setStopRequested: true, outputExpired: true, replay: true, text: '', errorCode: 'set_timeout',
+    }));
+    store.getState().setCandidateEvent(event('set-one', 1, 'branch-two', 1, 4, 'streaming', {
+      replay: true, text: 'retired',
+    }));
+    const finalSet = store.getState().candidateSet;
+    result = {
+      branchIsolation,
+      staleBranchReplayIgnored,
+      queuedCancelled: stoppedSet?.branches[1]?.state === 'cancelled',
+      retiredSetIgnored: finalSet?.setId === 'set-three' && finalSet.generation === 4,
+      wholeSetStopped: stoppedSet?.setState === 'stopped' && stoppedSet.stopRequested,
+      timeoutBranchesTerminal: finalSet?.setState === 'error' &&
+        finalSet.branches.every((branch) => branch.state === 'error' || branch.state === 'cancelled'),
+      expiredTextCleared: finalSet?.outputExpired === true && finalSet.branches.every((branch) => branch.text === ''),
     };
-    store.getState().setCandidateEvent({ ...base, candidateId: 'candidate-2', generation: 2, sequence: 0, state: 'pending' });
-    store.getState().setCandidateEvent({ ...base, candidateId: 'candidate-1', generation: 1, sequence: 1, state: 'streaming', delta: 'stale' });
-    const afterStale = store.getState().candidate;
-    store.getState().setCandidateEvent({ ...base, candidateId: 'candidate-2', generation: 2, sequence: 0, state: 'pending', text: '', replay: true });
-    const result = {
-      generation: store.getState().candidateGeneration,
-      candidateId: store.getState().candidate?.candidateId,
-      staleDeltaIgnored: afterStale?.candidateId === 'candidate-2' && afterStale.text === '',
-      replayRecovered: store.getState().candidate?.generation === 2,
-    };
-    if (result.generation !== 2 || result.candidateId !== 'candidate-2' || !result.staleDeltaIgnored || !result.replayRecovered) {
-      throw new Error('Candidate generation recovery failed.');
+    if (!result.branchIsolation || !result.staleBranchReplayIgnored || !result.queuedCancelled || !result.retiredSetIgnored || !result.wholeSetStopped || !result.timeoutBranchesTerminal || !result.expiredTextCleared) {
+      throw new Error('Synthetic candidate-set store check failed.');
     }
-    return result;
   } finally {
     store.getState().clearPairing();
   }
+  return { ...result, cleared: store.getState().candidateSet === null && store.getState().capability === null };
 }
-```
+~~~
 
-This browser/store check is separate from the automated Pi/API/SSE runner. Neither check verifies full FV-002, full PI-004, model quality, or full section 23.2 acceptance.
+The direct synthetic store check passed for its covered store assertions. ControlsOnly and SyntheticStreamingOnly passed their bounded synthetic scopes; the parser-consumer check passed intercepted events without contacting the API/server or exercising product UI. R23 passed Branch 1 cancellation and Branch 2 completion/output retention, with sibling streaming observed by the store subscription only. R24-r2 passed actual Stop all and Revoke with both branches cancelled, one active provider request aborted, no queued-branch request, and cleared snapshot/candidate state. R24 Branch 1 streaming was visible; this does not establish sibling streaming. These results are bounded evidence, not full section 23.2/FV-002, real-model cancellation, or full-context acceptance. See SRS section 21.4 for detailed chronology and source applicability.
 
-| Check | Action | Required observation |
-|---|---|---|
-| Stored terminal-before-start recovery | Accept a terminal fallback before its pending start, then send the matching late start. | The terminal fallback stores a tombstone and advances the high-water mark without publishing an event. The matching late start is rejected. A later higher generation is accepted. |
-| Refused terminal fallback recovery | Fill the per-peer start and cancellation limits so Pi's first start and terminal fallback are refused. Wait for the limit window, then send a higher generation. After the higher generation is accepted, send the refused generation's late start and delta. | No event or high-water update occurs for the refused fallback. The higher generation is accepted. The now-retired lower start and delta are rejected. This is the case covered by the current runner. |
-| Candidate provider discovery | Pair an idle Pi session. Run the candidate command with a loopback endpoint, an exact model ID, and an output limit. | Pi finds one matching model. It reads the server context from props. It does not change the active Pi model or save provider settings. |
-| Redirect rejection | Use a task-owned loopback fixture server. Return redirects from model discovery, prompt templating, and model completion. Route each redirect to a local sentinel endpoint. | Each request fails closed. The completion test reaches the model request. The sentinel receives zero requests. No external destination is contacted. |
-| Context bound | Use a short synthetic branch and then a branch that exceeds the configured server context after template rendering and tokenization. | The short branch fits before inference. The long branch returns a context error and sends no chat request. An unavailable props, template, or tokenize route also stops before chat. |
-| Candidate stream | Run the bounded candidate command against the existing local F16 model. | Baobab receives pending, streaming, and terminal events for the exact pair, session, base entry, snapshot sequence, epoch, and generation. The Pi session snapshot and Pi session file do not change. |
-| Candidate completion cleanup | After a completed or error event, send `/baobab cancel` as a cleanup barrier, then reconnect the authenticated browser SSE. | The Pi completion promise settles. The replay shows the same terminal state. The next candidate starts only after local cleanup completes. |
-| Provider registry ownership | In the temporary Pi extension, register a synthetic provider, call the public offline refresh, replace its config, then clean up by reference identity. Check the candidate provider catalog after normal completion. Register a conflict and run the candidate command. | The config reference stays stable across refresh and changes after replacement. Normal candidate cleanup removes its own registration. The conflicting provider remains registered and the candidate command reports a warning without a new candidate event. The test extension removes only the config reference it owns. User-selected provider preservation remains unverified. |
-| Synthetic sensitive-looking text | Use a fake path and a fake secret string in a synthetic visible message. Do not use a real credential. | The UI warns that visible text may contain sensitive values. Structural filters do not remove those values from the text. The candidate request remains local. |
-| No tool or hidden-context transfer | Use visible test text and record tool calls. | The model receives only visible user/assistant text and the fixed candidate instruction. The provider call has no tool definitions. No tool runs. The candidate is labeled model output, not hidden reasoning. The test makes no claim that paths or secrets inside text are filtered. |
-| Cancellation | Cancel from Baobab, then repeat with /baobab cancel. Also revoke pairing while output streams. | The provider request aborts. The candidate reaches a terminal state. No later delta is accepted. Revoke clears the candidate and snapshot. |
-| Stale session or branch | Change the active branch or session while a candidate runs. Deliver a delayed event from the old candidate. | The old candidate is cancelled. The server rejects the delayed event. The browser does not restore stale output. |
-| Candidate replay race | Finish one generation, start a higher generation, then attempt to deliver an older generation after the higher one is visible. Reconnect the stream. | The server rejects the older generation. The browser keeps the higher generation. The reconnect replay restores only the current generation. |
-| Unavailable endpoint or model | Stop the task-owned server or request a model ID that is not in its model list. | Baobab shows a bounded error state. Pi remains usable. The command does not change the active model or session. |
-| Provider collision | Register a provider with the candidate provider ID before the command. | The command reports the conflict. It does not replace or remove the existing provider. |
-| Disabled Pi behavior | Start Pi with no approved pair and with the local server unavailable. Use normal Pi navigation and commands. | The extension does not query or connect to llama-server. Pi remains usable. |
-| Output and event bounds | Stream synthetic output at and above the configured UTF-8 byte and event limits. | The server enforces the cumulative output, per-event, event-count, and duration limits. A terminal error prevents later deltas from restoring output. |
 
-The candidate slice does not verify multiple branches, side-by-side comparison, manual correction, accepted continuation, or full Pi context preservation. It does not verify tool authorization for a later continuation. It does not complete FV-002, PI-004, PI-006 through PI-008, FV-005, FV-006, FV-049, or FV-050.
+## Bounded multi-branch verification status
+
+The R23 synthetic flow verified actual Branch 1 cancellation and Branch 2 completion with output retained; Branch 2 streaming was observed by the store subscription only. The DOM sampler and cell poll did not observe it, so visible sibling streaming remains unverified. The R24-r2 synthetic flow separately verified actual Stop all (both branches cancelled, one active provider request aborted, no queued request) and actual Revoke (snapshot markers, candidate cards, and capability cleared; the connection state became revoked). R24 Branch 1 streaming was visible in its own trace; this does not establish sibling streaming. Neither flow verifies real llama.cpp cancellation, full Pi context, PI-004, complete FV-002, or the full section 23.2 acceptance boundary. Historical failures and the R22-r2 unknown-notification result remain in SRS section 21.4.

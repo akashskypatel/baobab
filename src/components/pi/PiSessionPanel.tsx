@@ -11,7 +11,7 @@ import {
   sendPiSessionHeartbeat,
 } from '../../api/piSessions';
 import { usePiSessionStore } from '../../store/usePiSessionStore';
-import type { PiSessionStreamEvent } from '../../types/piSession';
+import type { PiCandidateBranch, PiCandidateSet, PiSessionStreamEvent } from '../../types/piSession';
 
 interface PiSessionPanelProps {
   onClose: () => void;
@@ -30,6 +30,8 @@ function candidateErrorText(code: string | undefined): string {
     case 'capability_unavailable': return 'The server does not support a required candidate check.';
     case 'output_limit': return 'The candidate reached its output limit.';
     case 'request_timeout': return 'The candidate request reached its time limit.';
+    case 'branch_timeout': return 'This branch reached its time limit.';
+    case 'set_timeout': return 'The candidate set reached its total time limit.';
     case 'stale_session': return 'The Pi session or branch changed. Start a new candidate.';
     case 'user_cancelled': return 'The candidate was cancelled.';
     default: return 'The local model could not complete this candidate.';
@@ -60,7 +62,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
   const sessionId = usePiSessionStore((s) => s.sessionId);
   const connection = usePiSessionStore((s) => s.connection);
   const snapshot = usePiSessionStore((s) => s.snapshot);
-  const candidate = usePiSessionStore((s) => s.candidate);
+  const candidateSet = usePiSessionStore((s) => s.candidateSet);
   const lastReceivedAt = usePiSessionStore((s) => s.lastReceivedAt);
   const error = usePiSessionStore((s) => s.error);
   const setPairing = usePiSessionStore((s) => s.setPairing);
@@ -236,17 +238,53 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     });
   };
 
-  const handleCancelCandidate = async () => {
+  const handleCancelBranch = async (branchId: string) => {
     const current = usePiSessionStore.getState();
-    if (!current.capability || !current.pairingId || !current.pairEpoch || !current.candidate ||
-        !['pending', 'streaming'].includes(current.candidate.state)) return;
+    if (!current.capability || !current.pairingId || !current.pairEpoch || !current.candidateSet) return;
     setCandidateError(null);
     try {
-      await cancelPiCandidate(current.capability, current.pairingId, current.candidate.candidateId, current.candidate.generation, current.pairEpoch);
+      await cancelPiCandidate(current.capability, current.pairingId, current.candidateSet.setId,
+        current.candidateSet.generation, current.pairEpoch, branchId);
     } catch {
-      if (mounted.current) setCandidateError('Baobab could not send the cancel request. The candidate remains bounded by its local timeout.');
+      if (mounted.current) setCandidateError('Baobab could not send the branch cancel request. The branch remains bounded by its time limit.');
     }
   };
+
+  const handleStopCandidateSet = async () => {
+    const current = usePiSessionStore.getState();
+    if (!current.capability || !current.pairingId || !current.pairEpoch || !current.candidateSet) return;
+    setCandidateError(null);
+    try {
+      await cancelPiCandidate(current.capability, current.pairingId, current.candidateSet.setId,
+        current.candidateSet.generation, current.pairEpoch, undefined, true);
+    } catch {
+      if (mounted.current) setCandidateError('Baobab could not send Stop all. The set remains bounded by its total time limit.');
+    }
+  };
+
+  const renderCandidateBranch = (set: PiCandidateSet, branch: PiCandidateBranch) => (
+    <article key={branch.branchId} className="rounded-md border border-[var(--color-border)] bg-[var(--color-card)] p-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10px] font-semibold text-[var(--color-text-secondary)]">Branch {branch.branchIndex + 1}</span>
+        <span className="text-[10px] text-[var(--color-text-muted)]">
+          {branch.cancelRequested ? 'Cancelling' : branch.state}
+        </span>
+      </div>
+      {branch.text && <div className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-[var(--color-bg-secondary)] p-2 text-xs leading-relaxed text-[var(--color-text)]">{branch.text}</div>}
+      {branch.state === 'queued' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Waiting for the active branch to stop or finish.</p>}
+      {branch.state === 'pending' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Checking the configured local model and context limit.</p>}
+      {branch.state === 'streaming' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Candidate text is streaming.</p>}
+      {branch.state === 'completed' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Branch complete. Review the model output before use.</p>}
+      {branch.state === 'cancelled' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">{branch.errorCode === 'set_timeout' ? 'The set deadline expired; this branch did not start or continue.' : 'Branch stopped. Partial text remains in memory until the set is cleared.'}</p>}
+      {branch.state === 'error' && <p role="alert" className="mt-2 text-[10px] text-[var(--color-warning)]">{candidateErrorText(branch.errorCode)}</p>}
+      {!set.stopRequested && !branch.cancelRequested && ['queued', 'pending', 'streaming'].includes(branch.state) && (
+        <button type="button" onClick={() => void handleCancelBranch(branch.branchId)}
+          className="mt-2 rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
+          Cancel branch {branch.branchIndex + 1}
+        </button>
+      )}
+    </article>
+  );
 
   const handleClose = () => {
     claimController.current?.abort();
@@ -363,30 +401,38 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
 
             {error && <div role="status" className="mt-3 rounded-md bg-[var(--color-warning-bg)] px-3 py-2 text-xs text-[var(--color-warning)]">{error}</div>}
 
-            <section className="mt-4 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-secondary)] p-3" aria-label="Pi candidate output">
+            <section className="mt-4 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-secondary)] p-3" aria-label="Pi candidate set">
               <div className="flex items-center justify-between gap-2">
-                <div className="text-[10px] font-bold uppercase tracking-wide text-[var(--color-text-muted)]">Candidate output</div>
-                {candidate && <span className="text-[10px] text-[var(--color-text-muted)]">{candidate.state}</span>}
+                <div className="text-[10px] font-bold uppercase tracking-wide text-[var(--color-text-muted)]">Candidate set</div>
+                {candidateSet && <span className="text-[10px] text-[var(--color-text-muted)]">{candidateSet.setState}</span>}
               </div>
               <p className="mt-2 text-[10px] leading-relaxed text-[var(--color-text-secondary)]">
-                In Pi, run <code>/baobab candidate &lt;local-server-url&gt; &lt;model-id&gt; &lt;output-tokens&gt;</code>. The command sends visible user and assistant text from the active branch, plus a fixed instruction, to the configured local model. Visible text can contain paths, credentials, or secrets, and the model may repeat them.
+                In Pi, run <code>/baobab candidate &lt;local-server-url&gt; &lt;model-id&gt; &lt;output-tokens&gt; [--branches 1|2]</code>. Branches use one captured visible snapshot and run sequentially. The token value is a requested limit per branch; the set is capped at 256 requested tokens total. Pi <code>/baobab cancel</code> stops the whole set. Cancel branch below affects only that branch.
               </p>
               <p className="mt-2 text-[10px] leading-relaxed text-[var(--color-text-muted)]">
-                The candidate is model output, not hidden reasoning. Structural filtering omits system and tool metadata. The candidate is not written to the Pi session, cannot run tools, and does not preserve the full Pi context.
+                Limits: 120 seconds and 64 KiB of text per branch; 240 seconds and 128 KiB across the set.
               </p>
-              {candidate && (
+              <p className="mt-2 text-[10px] leading-relaxed text-[var(--color-text-muted)]">
+                Candidate text is model output, not hidden reasoning. Structural filtering omits system and tool metadata but cannot remove secrets from visible text. Output stays temporary, is not written to Pi, and cannot run tools. This visible-text slice does not preserve full Pi context.
+              </p>
+              {candidateSet && (
                 <>
+                  {candidateSet.outputExpired && <p role="status" className="mt-2 text-[10px] text-[var(--color-text-muted)]">Candidate text expired. Branch status remains until the pairing closes or a new set starts.</p>}
                   <div className="mt-3 flex items-center justify-between gap-2 text-[10px] text-[var(--color-text-muted)]">
-                    <span>Base entry {candidate.baseEntryId.slice(-8)}</span>
-                    <span className="font-mono">{candidate.modelId}</span>
+                    <span>Base entry {candidateSet.baseEntryId.slice(-8)}</span>
+                    <span className="font-mono">{candidateSet.modelId}</span>
                   </div>
-                  {candidate.text && <div className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-[var(--color-card)] p-2 text-xs leading-relaxed text-[var(--color-text)]">{candidate.text}</div>}
-                  {candidate.state === 'pending' && <p className="mt-2 text-[11px] text-[var(--color-text-secondary)]">Checking the configured local model and context limit.</p>}
-                  {candidate.state === 'streaming' && <p className="mt-2 text-[11px] text-[var(--color-text-secondary)]">Candidate text is streaming.</p>}
-                  {candidate.state === 'completed' && <p className="mt-2 text-[11px] text-[var(--color-text-secondary)]">Candidate complete. Review it before you use any text.</p>}
-                  {candidate.state === 'cancelled' && <p className="mt-2 text-[11px] text-[var(--color-text-secondary)]">Candidate cancelled. Partial text remains in memory until the pairing or branch changes.</p>}
-                  {candidate.state === 'error' && <p role="alert" className="mt-2 text-[11px] text-[var(--color-warning)]">{candidateErrorText(candidate.errorCode)}</p>}
-                  {['pending', 'streaming'].includes(candidate.state) && <button type="button" onClick={() => void handleCancelCandidate()} className="mt-3 w-full rounded-md border border-[var(--color-border)] px-2 py-1.5 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-card)]">Cancel candidate</button>}
+                  <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">
+                    Requested output limit: {candidateSet.requestedTokensTotal} tokens total across {candidateSet.branchCount} branch{candidateSet.branchCount === 1 ? '' : 'es'}.
+                  </p>
+                  <div className="mt-3 space-y-2">
+                    {candidateSet.branches.map((branch) => renderCandidateBranch(candidateSet, branch))}
+                  </div>
+                  {candidateSet.setState === 'stopping' && <p className="mt-2 text-[10px] text-[var(--color-text-secondary)]">Stopping the active request. Queued branches will not start.</p>}
+                  {candidateSet.setState === 'error' && candidateSet.errorCode && <p role="alert" className="mt-2 text-[10px] text-[var(--color-warning)]">{candidateErrorText(candidateSet.errorCode)}</p>}
+                  {!candidateSet.stopRequested && ['active', 'stopping'].includes(candidateSet.setState) && (
+                    <button type="button" onClick={() => void handleStopCandidateSet()} className="mt-3 w-full rounded-md border border-[var(--color-warning)] px-2 py-1.5 text-[10px] font-semibold text-[var(--color-warning)] hover:bg-[var(--color-warning-bg)]">Stop all candidates</button>
+                  )}
                 </>
               )}
               {candidateError && <p role="alert" className="mt-2 text-[10px] text-[var(--color-warning)]">{candidateError}</p>}

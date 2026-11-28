@@ -13,8 +13,10 @@ const MAX_QUEUE_BYTES = 1024 * 1024;
 const CANDIDATE_PROVIDER_ID = "baobab-local-llama-candidate";
 const CANDIDATE_DISCOVERY_TIMEOUT_MS = 3_000;
 const CANDIDATE_TIMEOUT_MS = 120_000;
+const CANDIDATE_SET_TIMEOUT_MS = 240_000;
 const CANDIDATE_STATUS_INTERVAL_MS = 500;
 const CANDIDATE_MAX_OUTPUT_TOKENS = 128;
+const CANDIDATE_MAX_SET_OUTPUT_TOKENS = 256;
 const CANDIDATE_MAX_OUTPUT_BYTES = 64 * 1024;
 const CANDIDATE_MAX_DELTA_BYTES = 8 * 1024;
 const CANDIDATE_MAX_EVENTS = 1024;
@@ -25,8 +27,9 @@ const CANDIDATE_INSTRUCTION = "Generate one alternative user-facing continuation
 type SessionState = "idle" | "running" | "sync_limited";
 type PairStatus = "pending" | "approved" | "expired" | "revoked";
 type PairPhase = "confirming" | "registering" | "pending" | "approved";
-type CandidateState = "pending" | "streaming" | "completed" | "cancelled" | "error";
-type CandidateErrorCode = "endpoint_unavailable" | "model_unavailable" | "context_limit" | "capability_unavailable" | "provider_error" | "output_limit" | "request_timeout" | "stale_session" | "user_cancelled";
+type CandidateBranchState = "queued" | "pending" | "streaming" | "completed" | "cancelled" | "error";
+type CandidateState = Exclude<CandidateBranchState, "queued">;
+type CandidateErrorCode = "endpoint_unavailable" | "model_unavailable" | "context_limit" | "capability_unavailable" | "provider_error" | "output_limit" | "request_timeout" | "branch_timeout" | "set_timeout" | "stale_session" | "user_cancelled";
 
 interface SessionTextEntry {
   id: string;
@@ -47,28 +50,74 @@ interface SessionSnapshot {
   entries: SessionTextEntry[];
 }
 
-interface CandidateRun {
-  candidateId: string;
+interface CandidateBranchRun {
+  branchId: string;
+  branchIndex: number;
+  state: CandidateBranchState;
+  sequence: number;
+  eventCount: number;
+  outputBytes: number;
+  started: boolean;
+  terminal: boolean;
+  cancelRequested: boolean;
+  controller: AbortController | null;
+  deadlineAt: number;
+  startedAt: number | null;
+  errorCode?: CandidateErrorCode;
+  terminalPromise: Promise<void> | null;
+}
+
+interface CandidateSetRun {
+  setId: string;
   generation: number;
+  createdAt: number;
   baseEntryId: string;
   snapshotSequence: number;
   deadlineAt: number;
   modelId: string;
   controller: AbortController;
-  sequence: number;
-  eventCount: number;
-  outputBytes: number;
+  branches: CandidateBranchRun[];
+  requestedTokensPerBranch: number;
+  requestedTokensTotal: number;
+  totalBytes: number;
+  totalEvents: number;
+  outputExpired: boolean;
+  errorCode?: CandidateErrorCode;
   started: boolean;
   startAttempted: boolean;
-  terminal: boolean;
+  stopRequested: boolean;
   keepProvider: boolean;
   completion: Promise<void> | null;
+}
+
+interface CandidateSetStatus {
+  setId: string;
+  generation: number;
+  state: "active" | "stopping" | "completed" | "stopped" | "error";
+  stopRequested: boolean;
+  errorCode?: CandidateErrorCode;
+  deadlineAt: number;
+  totalBytes: number;
+  eventCount: number;
+  outputExpired: boolean;
+  branches: Array<{
+    branchId: string;
+    branchIndex: number;
+    state: CandidateBranchState;
+    sequence: number;
+    eventCount: number;
+    byteLength: number;
+    startedAt: number | null;
+    cancelRequested: boolean;
+    errorCode?: CandidateErrorCode;
+  }>;
 }
 
 interface CandidateRequest {
   origin: string;
   modelId: string;
   maxOutputTokens: number;
+  branchCount: 1 | 2;
 }
 
 interface PairSession {
@@ -93,8 +142,8 @@ interface PairSession {
   sending: boolean;
   needsSnapshot: boolean;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
-  candidateGeneration: number;
-  candidate: CandidateRun | null;
+  candidateSetGeneration: number;
+  candidateSet: CandidateSetRun | null;
 }
 
 class PairingError extends Error {
@@ -354,7 +403,7 @@ async function stopSpecificPair(pair: PairSession, reason: string, notifyServer:
   pair.heartbeatTimer = null;
   pair.controller.abort(reason);
   pair.stopping = (async () => {
-    await cancelCandidate(pair, "stale_session");
+    await cancelCandidateSet(pair, "stale_session");
     if (pair.registrationPromise) await pair.registrationPromise.catch(() => undefined);
     if (notifyServer && pair.registrationPromise) {
       await cancelRegistration(pair);
@@ -477,8 +526,8 @@ async function pairSession(ctx: ExtensionContext): Promise<void> {
     sending: false,
     needsSnapshot: false,
     heartbeatTimer: null,
-    candidateGeneration: 0,
-    candidate: null,
+    candidateSetGeneration: 0,
+    candidateSet: null,
   };
   activePair = pair;
   try {
@@ -532,6 +581,11 @@ function reportStatus(ctx: ExtensionContext): void {
 
 function parseCandidateRequest(args: string): CandidateRequest {
   const parts = args.trim().split(/\s+/);
+  let branchCount: 1 | 2 = 1;
+  if (parts.length === 5 && parts[3] === "--branches" && (parts[4] === "1" || parts[4] === "2")) {
+    branchCount = Number(parts[4]) as 1 | 2;
+    parts.splice(3);
+  }
   if (parts.length !== 3) throw new CandidateFailure("capability_unavailable");
   let endpoint: URL;
   try {
@@ -549,18 +603,22 @@ function parseCandidateRequest(args: string): CandidateRequest {
   if (!/^\d+$/.test(parts[2])) throw new CandidateFailure("capability_unavailable");
   const maxOutputTokens = Number(parts[2]);
   if (!/^[^\s]{1,128}$/.test(parts[1]) || !Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 ||
-      maxOutputTokens > CANDIDATE_MAX_OUTPUT_TOKENS) {
+      maxOutputTokens > CANDIDATE_MAX_OUTPUT_TOKENS ||
+      maxOutputTokens * branchCount > CANDIDATE_MAX_SET_OUTPUT_TOKENS) {
     throw new CandidateFailure("capability_unavailable");
   }
-  return { origin: endpoint.origin, modelId: parts[1], maxOutputTokens };
+  return { origin: endpoint.origin, modelId: parts[1], maxOutputTokens, branchCount };
 }
 
-function candidateSignal(pair: PairSession, run: CandidateRun): AbortSignal {
-  return AbortSignal.any([
+function candidateSignal(pair: PairSession, set: CandidateSetRun, branch?: CandidateBranchRun): AbortSignal {
+  const signals = [
     pair.controller.signal,
-    run.controller.signal,
-    AbortSignal.timeout(Math.max(1, run.deadlineAt - Date.now())),
-  ]);
+    set.controller.signal,
+    AbortSignal.timeout(Math.max(1, set.deadlineAt - Date.now())),
+  ];
+  if (branch?.controller) signals.push(branch.controller.signal);
+  if (branch?.deadlineAt) signals.push(AbortSignal.timeout(Math.max(1, branch.deadlineAt - Date.now())));
+  return AbortSignal.any(signals);
 }
 
 function localOriginFetch(origin: string): typeof fetch {
@@ -592,11 +650,17 @@ function localOriginFetch(origin: string): typeof fetch {
   };
 }
 
-function assertCandidateCurrent(pair: PairSession, run: CandidateRun, ctx: ExtensionContext): void {
-  if (activePair !== pair || pair.candidate !== run || !pair.approved || pair.controller.signal.aborted ||
-      run.controller.signal.aborted || ctx.sessionManager.getSessionId() !== pair.sessionId ||
-      Date.now() >= run.deadlineAt) {
+function assertCandidateSetCurrent(pair: PairSession, set: CandidateSetRun, ctx: ExtensionContext, branch?: CandidateBranchRun): void {
+  if (activePair !== pair || pair.candidateSet !== set || !pair.approved || pair.controller.signal.aborted ||
+      set.controller.signal.aborted || ctx.sessionManager.getSessionId() !== pair.sessionId ||
+      pair.latestSnapshot?.sequence !== set.snapshotSequence ||
+      pair.latestSnapshot.entries.at(-1)?.id !== set.baseEntryId ||
+      currentVisibleEntryId(ctx) !== set.baseEntryId) {
     throw new CandidateFailure("stale_session");
+  }
+  if (Date.now() >= set.deadlineAt) throw new CandidateFailure("set_timeout");
+  if (branch && branch.deadlineAt > 0 && Date.now() >= branch.deadlineAt) {
+    throw new CandidateFailure("branch_timeout");
   }
 }
 
@@ -690,119 +754,362 @@ function splitCandidateDelta(value: string): string[] {
   return parts;
 }
 
-async function postCandidateEvent(
-  pair: PairSession,
-  run: CandidateRun,
-  state: CandidateState,
-  delta?: string,
-  errorCode?: CandidateErrorCode,
-  terminal = false,
-): Promise<void> {
-  if (!run.started && state !== "pending" && !run.startAttempted) throw new CandidateFailure("stale_session");
-  if (run.eventCount >= CANDIDATE_MAX_EVENTS ||
-      (state === "streaming" && run.eventCount >= CANDIDATE_MAX_EVENTS - 1)) {
-    throw new CandidateFailure("output_limit");
-  }
-  const deltaBytes = delta === undefined ? 0 : new TextEncoder().encode(delta).byteLength;
-  if (deltaBytes > CANDIDATE_MAX_DELTA_BYTES || run.outputBytes + deltaBytes > CANDIDATE_MAX_OUTPUT_BYTES) {
-    throw new CandidateFailure("output_limit");
-  }
-  const sequence = run.started ? run.sequence + 1 : state === "pending" ? 0 : 1;
-  if (state === "pending") run.startAttempted = true;
+async function postCandidateSetStart(pair: PairSession, set: CandidateSetRun): Promise<void> {
+  const first = set.branches[0];
+  set.startAttempted = true;
   const body = {
     protocolVersion: 1,
     pairingId: pair.pairingId,
     bridgeId: pair.bridgeId,
     sessionId: pair.sessionId,
     pairEpoch: pair.pairEpoch,
-    candidateId: run.candidateId,
-    generation: run.generation,
-    baseEntryId: run.baseEntryId,
-    snapshotSequence: run.snapshotSequence,
-    sequence,
-    state,
-    modelId: run.modelId,
-    ...(delta === undefined ? {} : { delta }),
-    ...(errorCode === undefined ? {} : { errorCode }),
+    setId: set.setId,
+    setGeneration: set.generation,
+    baseEntryId: set.baseEntryId,
+    snapshotSequence: set.snapshotSequence,
+    branchId: first.branchId,
+    branchIndex: first.branchIndex,
+    branchCount: set.branches.length,
+    branchSequence: 0,
+    state: "pending",
+    modelId: set.modelId,
+    requestedTokensPerBranch: set.requestedTokensPerBranch,
+    requestedTokensTotal: set.requestedTokensTotal,
+    branchIds: set.branches.map((branch) => branch.branchId),
   };
-  await request("/sessions/candidates/events", "POST", body, pair.bridgeToken,
-    terminal ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : candidateSignal(pair, run));
-  run.sequence = sequence;
-  run.eventCount += 1;
-  run.outputBytes += deltaBytes;
-  run.started = true;
+  await request("/sessions/candidates/events", "POST", body, pair.bridgeToken, candidateSignal(pair, set));
+  set.started = true;
 }
 
-async function finishCandidate(
+async function postCandidateBranchEvent(
   pair: PairSession,
-  run: CandidateRun,
-  state: "completed" | "cancelled" | "error",
+  set: CandidateSetRun,
+  branch: CandidateBranchRun,
+  state: CandidateState,
+  delta?: string,
   errorCode?: CandidateErrorCode,
+  stopSet = false,
 ): Promise<void> {
-  if (run.terminal) return;
-  run.terminal = true;
-  run.controller.abort(state);
-  if (run.started || run.startAttempted) {
-    await postCandidateEvent(pair, run, state, undefined, errorCode, true).catch(() => undefined);
+  const terminal = state === "completed" || state === "cancelled" || state === "error";
+  if (branch.terminal && !terminal) return;
+  if (state === "streaming" && (!branch.started || branch.cancelRequested || set.stopRequested)) {
+    throw new CandidateFailure("stale_session");
+  }
+  if (branch.eventCount >= CANDIDATE_MAX_EVENTS ||
+      (state === "streaming" && branch.eventCount >= CANDIDATE_MAX_EVENTS - 2)) {
+    throw new CandidateFailure("output_limit");
+  }
+  if (state === "pending" && branch.state === "queued") {
+    const reservedSetEvents = set.branches.reduce((total, item) => {
+      if (item.terminal) return total;
+      return total + (item === branch || item.state === "pending" || item.state === "streaming" ? 2 : 1);
+    }, 0);
+    if (set.totalEvents + 1 + reservedSetEvents > CANDIDATE_MAX_EVENTS * 2) {
+      set.stopRequested = true;
+      set.errorCode = "output_limit";
+      set.controller.abort("output_limit");
+      throw new CandidateFailure("output_limit");
+    }
+  }
+  const deltaBytes = delta === undefined ? 0 : new TextEncoder().encode(delta).byteLength;
+  if (deltaBytes > CANDIDATE_MAX_DELTA_BYTES || branch.outputBytes + deltaBytes > CANDIDATE_MAX_OUTPUT_BYTES) {
+    throw new CandidateFailure("output_limit");
+  }
+  const liveBranches = set.branches.filter((item) => !item.terminal);
+  const reservedSetEvents = liveBranches.reduce((total, item) => total + (item.state === "queued" ? 1 : 2), 0);
+  if (state === "streaming" && set.totalEvents + 1 + reservedSetEvents > CANDIDATE_MAX_EVENTS * 2) {
+    set.stopRequested = true;
+    set.errorCode = "output_limit";
+    set.controller.abort("output_limit");
+    throw new CandidateFailure("output_limit");
+  }
+  if (set.totalBytes + deltaBytes > CANDIDATE_MAX_OUTPUT_BYTES * 2) {
+    set.stopRequested = true;
+    set.errorCode = "output_limit";
+    set.controller.abort("output_limit");
+    throw new CandidateFailure("output_limit");
+  }
+  if (!set.started && !(set.startAttempted && branch.branchIndex === 0 && terminal)) {
+    throw new CandidateFailure("stale_session");
+  }
+  let eventState = state;
+  let eventErrorCode = errorCode;
+  let eventStopSet = stopSet;
+  let sequence = branch.sequence + 1;
+  const bodyFor = (branchSequence: number) => ({
+    protocolVersion: 1,
+    pairingId: pair.pairingId,
+    bridgeId: pair.bridgeId,
+    sessionId: pair.sessionId,
+    pairEpoch: pair.pairEpoch,
+    setId: set.setId,
+    setGeneration: set.generation,
+    baseEntryId: set.baseEntryId,
+    snapshotSequence: set.snapshotSequence,
+    branchId: branch.branchId,
+    branchIndex: branch.branchIndex,
+    branchCount: set.branches.length,
+    branchSequence,
+    state: eventState,
+    modelId: set.modelId,
+    requestedTokensPerBranch: set.requestedTokensPerBranch,
+    requestedTokensTotal: set.requestedTokensTotal,
+    ...(!set.started && set.startAttempted ? { branchIds: set.branches.map((item) => item.branchId) } : {}),
+    ...(eventStopSet ? { stopSet: true } : {}),
+    ...(delta === undefined ? {} : { delta }),
+    ...(eventErrorCode === undefined ? {} : { errorCode: eventErrorCode }),
+  });
+  const send = (body: ReturnType<typeof bodyFor>) => request(
+    "/sessions/candidates/events",
+    "POST",
+    body,
+    pair.bridgeToken,
+    terminal ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : candidateSignal(pair, set, branch),
+  );
+  try {
+    await send(bodyFor(sequence));
+  } catch (error) {
+    if (!terminal || !(error instanceof PairingError) || error.status !== 409) throw error;
+    let status: CandidateSetStatus;
+    try {
+      status = await readCandidateSetStatus(pair, set, undefined, true);
+      applyCandidateSetStatus(set, status);
+    } catch {
+      throw error;
+    }
+    const current = status.branches.find((item) => item.branchId === branch.branchId);
+    if (!current) throw error;
+    if (current.state === "completed" || current.state === "cancelled" || current.state === "error") return;
+    if (current.sequence < sequence && !current.cancelRequested && !status.stopRequested) throw error;
+    if (current.cancelRequested || status.stopRequested) {
+      eventState = "cancelled";
+      eventErrorCode = set.errorCode ?? current.errorCode ?? branch.errorCode ?? "user_cancelled";
+      eventStopSet = eventStopSet || status.stopRequested;
+    }
+    sequence = branch.sequence + 1;
+    await send(bodyFor(sequence));
+  }
+  applyCandidateBranchAcknowledgment(set, branch, sequence, eventState, deltaBytes, eventErrorCode);
+}
+
+export function applyCandidateBranchAcknowledgment(
+  set: CandidateSetRun,
+  branch: CandidateBranchRun,
+  sequence: number,
+  state: CandidateState,
+  deltaBytes: number,
+  errorCode?: CandidateErrorCode,
+): void {
+  if (branch.sequence < sequence) {
+    branch.sequence = sequence;
+    branch.eventCount += 1;
+    branch.outputBytes += deltaBytes;
+    branch.started = true;
+    branch.state = state;
+    if (state === "pending") {
+      branch.startedAt = branch.startedAt ?? Date.now();
+      const localDeadline = Math.min(set.deadlineAt, branch.startedAt + CANDIDATE_TIMEOUT_MS);
+      branch.deadlineAt = branch.deadlineAt === 0 ? localDeadline : Math.min(branch.deadlineAt, localDeadline);
+    }
+    if (deltaBytes > 0) set.totalBytes += deltaBytes;
+    set.totalEvents += 1;
+    if (state === "completed" || state === "cancelled" || state === "error") {
+      branch.terminal = true;
+      branch.errorCode = errorCode;
+      branch.cancelRequested = false;
+      branch.controller?.abort(state);
+    }
   }
 }
 
-async function cancelCandidate(pair: PairSession, errorCode: CandidateErrorCode = "stale_session"): Promise<void> {
-  const run = pair.candidate;
-  if (!run) return;
-  await finishCandidate(pair, run, "cancelled", errorCode);
-  if (run.completion) await run.completion;
+async function finishCandidateBranch(
+  pair: PairSession,
+  set: CandidateSetRun,
+  branch: CandidateBranchRun,
+  state: "completed" | "cancelled" | "error",
+  errorCode?: CandidateErrorCode,
+  stopSet = false,
+): Promise<void> {
+  if (branch.terminalPromise) return branch.terminalPromise;
+  if (branch.terminal) return;
+  branch.controller?.abort(state);
+  branch.terminalPromise = (async () => {
+    if (set.started) {
+      try {
+        applyCandidateSetStatus(set, await readCandidateSetStatus(pair, set, undefined, true));
+      } catch {
+        if (pair.controller.signal.aborted) return;
+      }
+    }
+    if (branch.terminal) return;
+    let finalState = state;
+    let finalErrorCode = errorCode;
+    let finalStopSet = stopSet || set.stopRequested;
+    if (branch.cancelRequested && !set.errorCode) {
+      finalState = "cancelled";
+      finalErrorCode = "user_cancelled";
+    }
+    branch.terminal = true;
+    branch.state = finalState;
+    branch.errorCode = finalErrorCode;
+    branch.controller?.abort(finalState);
+    await postCandidateBranchEvent(pair, set, branch, finalState, undefined, finalErrorCode, finalStopSet)
+      .catch(() => undefined);
+  })();
+  await branch.terminalPromise;
 }
 
-async function monitorCandidate(pair: PairSession, run: CandidateRun): Promise<void> {
+async function cancelCandidateSet(pair: PairSession, errorCode: CandidateErrorCode = "stale_session"): Promise<void> {
+  const set = pair.candidateSet;
+  if (!set) return;
+  if (set.branches.every((branch) => branch.terminal)) {
+    if (set.completion) await set.completion;
+    return;
+  }
+  set.stopRequested = true;
+  set.controller.abort(errorCode);
+  for (const branch of set.branches) {
+    if (!branch.terminal) {
+      await finishCandidateBranch(pair, set, branch, "cancelled", errorCode, true);
+    }
+  }
+  if (set.completion) await set.completion;
+}
+
+async function readCandidateSetStatus(
+  pair: PairSession,
+  set: CandidateSetRun,
+  branch?: CandidateBranchRun,
+  ignoreSignal = false,
+): Promise<CandidateSetStatus> {
+  return request<CandidateSetStatus>(
+    "/sessions/candidates/status",
+    "POST",
+    { pairingId: pair.pairingId, setId: set.setId, setGeneration: set.generation, pairEpoch: pair.pairEpoch },
+    pair.bridgeToken,
+    ignoreSignal ? undefined : candidateSignal(pair, set, branch),
+  );
+}
+
+export function applyCandidateSetStatus(
+  set: CandidateSetRun,
+  status: CandidateSetStatus,
+): void {
+  if (status.setId !== set.setId || status.generation !== set.generation) {
+    throw new CandidateFailure("stale_session");
+  }
+  set.stopRequested = set.stopRequested || status.stopRequested;
+  set.errorCode = set.errorCode ?? status.errorCode;
+  set.outputExpired = set.outputExpired || status.outputExpired;
+  set.totalBytes = set.outputExpired ? 0 : Math.max(set.totalBytes, status.totalBytes);
+  set.totalEvents = Math.max(set.totalEvents, status.eventCount);
+  for (const value of status.branches) {
+    const branch = set.branches.find((item) => item.branchId === value.branchId);
+    if (!branch || branch.branchIndex !== value.branchIndex) throw new CandidateFailure("stale_session");
+    const terminalStatus = value.state === "completed" || value.state === "cancelled" || value.state === "error";
+    if (value.sequence < branch.sequence) continue;
+    if (branch.terminal && !terminalStatus) {
+      branch.sequence = Math.max(branch.sequence, value.sequence);
+      branch.eventCount = Math.max(branch.eventCount, value.eventCount);
+      branch.outputBytes = set.outputExpired ? 0 : Math.max(branch.outputBytes, value.byteLength);
+      branch.started = branch.started || value.startedAt !== null;
+      branch.startedAt = branch.startedAt ?? value.startedAt;
+      branch.cancelRequested = branch.cancelRequested || value.cancelRequested;
+      branch.errorCode = branch.errorCode ?? value.errorCode;
+      continue;
+    }
+    branch.state = value.state;
+    branch.sequence = Math.max(branch.sequence, value.sequence);
+    branch.eventCount = Math.max(branch.eventCount, value.eventCount);
+    branch.outputBytes = set.outputExpired ? 0 : Math.max(branch.outputBytes, value.byteLength);
+    branch.started = branch.started || value.startedAt !== null;
+    branch.startedAt = branch.startedAt ?? value.startedAt;
+    if (branch.startedAt !== null) {
+      const serverDeadline = Math.min(set.deadlineAt, branch.startedAt + CANDIDATE_TIMEOUT_MS);
+      branch.deadlineAt = branch.deadlineAt === 0 ? serverDeadline : Math.min(branch.deadlineAt, serverDeadline);
+    }
+    branch.cancelRequested = terminalStatus ? false : branch.cancelRequested || value.cancelRequested;
+    branch.errorCode = value.errorCode ?? branch.errorCode;
+    if (terminalStatus) {
+      branch.terminal = true;
+      branch.controller?.abort(value.errorCode ?? value.state);
+    }
+  }
+}
+
+async function isQueuedBranchCancelled(pair: PairSession, set: CandidateSetRun, branch: CandidateBranchRun): Promise<boolean> {
+  if (branch.branchIndex === 0 || set.stopRequested || pair.controller.signal.aborted) return false;
+  try {
+    applyCandidateSetStatus(set, await readCandidateSetStatus(pair, set));
+    return branch.state === "cancelled" && branch.errorCode === "user_cancelled" && !set.stopRequested;
+  } catch {
+    return false;
+  }
+}
+
+async function monitorCandidateSet(pair: PairSession, set: CandidateSetRun, branch: CandidateBranchRun): Promise<void> {
   let consecutiveFailures = 0;
-  while (!run.terminal && !run.controller.signal.aborted && !pair.controller.signal.aborted) {
-    if (Date.now() >= run.deadlineAt) {
-      await finishCandidate(pair, run, "error", "request_timeout");
+  while (!branch.terminal && !set.stopRequested && !pair.controller.signal.aborted) {
+    if (Date.now() >= set.deadlineAt) {
+      set.stopRequested = true;
+      set.errorCode = "set_timeout";
+      set.controller.abort("set_timeout");
+      return;
+    }
+    if (Date.now() >= branch.deadlineAt) {
+      branch.errorCode = "branch_timeout";
+      branch.controller?.abort("branch_timeout");
       return;
     }
     try {
-      const status = await request<{
-        candidateId: string;
-        generation: number;
-        state: CandidateState;
-        sequence: number;
-        errorCode?: CandidateErrorCode;
-      }>(
-        "/sessions/candidates/status",
-        "POST",
-        { pairingId: pair.pairingId, candidateId: run.candidateId, generation: run.generation, pairEpoch: pair.pairEpoch },
-        pair.bridgeToken,
-        candidateSignal(pair, run),
-      );
+      const status = await readCandidateSetStatus(pair, set, branch);
+      if (branch.terminal || branch.controller?.signal.aborted || set.controller.signal.aborted || pair.controller.signal.aborted) return;
       consecutiveFailures = 0;
-      if (status.candidateId !== run.candidateId || status.generation !== run.generation) {
-        await finishCandidate(pair, run, "error", "stale_session");
-        return;
-      }
-      if (status.state === "completed" || status.state === "cancelled" || status.state === "error") {
-        run.terminal = true;
-        run.controller.abort(status.state);
+      applyCandidateSetStatus(set, status);
+      const current = set.branches.find((item) => item.branchId === branch.branchId);
+      if (status.state === "error" || status.stopRequested || current?.cancelRequested ||
+          branch.terminal) {
+        if (status.stopRequested || status.state === "error") {
+          set.stopRequested = true;
+          set.errorCode = status.errorCode;
+          set.controller.abort(status.errorCode ?? "user_cancelled");
+        }
+        if (!branch.terminal) {
+          branch.cancelRequested = current?.cancelRequested ?? false;
+          branch.errorCode = current?.errorCode ?? (branch.cancelRequested ? "user_cancelled" : undefined);
+          branch.controller?.abort(branch.errorCode ?? "user_cancelled");
+        }
         return;
       }
     } catch (error) {
-      if (run.controller.signal.aborted || pair.controller.signal.aborted) return;
+      if (branch.controller?.signal.aborted || set.controller.signal.aborted || pair.controller.signal.aborted) return;
       consecutiveFailures += 1;
-      if (Date.now() >= run.deadlineAt) {
-        await finishCandidate(pair, run, "error", "request_timeout");
+      if (Date.now() >= set.deadlineAt) {
+        set.stopRequested = true;
+        set.errorCode = "set_timeout";
+        set.controller.abort("set_timeout");
         return;
       }
-      if (error instanceof PairingError && [401, 403, 410, 404].includes(error.status)) {
-        await finishCandidate(pair, run, "cancelled", "stale_session");
+      if (Date.now() >= branch.deadlineAt) {
+        branch.errorCode = "branch_timeout";
+        branch.controller?.abort("branch_timeout");
+        return;
+      }
+      if (error instanceof PairingError && [401, 403, 404, 409, 410].includes(error.status)) {
+        set.stopRequested = true;
+        branch.errorCode = "stale_session";
+        set.controller.abort("stale_session");
+        branch.controller?.abort("stale_session");
         return;
       }
       if (consecutiveFailures >= 2) {
-        await finishCandidate(pair, run, "error", "endpoint_unavailable");
+        branch.errorCode = "endpoint_unavailable";
+        branch.controller?.abort("endpoint_unavailable");
         return;
       }
     }
     try {
-      await delay(CANDIDATE_STATUS_INTERVAL_MS, candidateSignal(pair, run));
+      await delay(CANDIDATE_STATUS_INTERVAL_MS, candidateSignal(pair, set, branch));
     } catch {
       return;
     }
@@ -864,15 +1171,15 @@ async function startCandidate(pi: ExtensionAPI, rawArgs: string, ctx: ExtensionC
     ctx.ui.notify("Pair this Pi session before starting a candidate.", "warning");
     return;
   }
-  if (pair.candidate) {
-    ctx.ui.notify("A candidate is already active for this Pi session.", "warning");
+  if (pair.candidateSet) {
+    ctx.ui.notify("A candidate set is already active for this Pi session.", "warning");
     return;
   }
   let config: CandidateRequest;
   try {
     config = parseCandidateRequest(rawArgs);
   } catch {
-    ctx.ui.notify("Use /baobab candidate <local-server-url> <model-id> <output-tokens>.", "warning");
+    ctx.ui.notify("Use /baobab candidate <local-server-url> <model-id> <output-tokens> [--branches 1|2].", "warning");
     return;
   }
   if (ctx.modelRegistry.getProvider(CANDIDATE_PROVIDER_ID) || ctx.model?.provider === CANDIDATE_PROVIDER_ID) {
@@ -894,37 +1201,58 @@ async function startCandidate(pi: ExtensionAPI, rawArgs: string, ctx: ExtensionC
     ctx.ui.notify("The Pi branch changed. Wait for Baobab to receive the current snapshot, then try again.", "warning");
     return;
   }
-  const run: CandidateRun = {
-    candidateId: randomUUID(),
-    generation: pair.candidateGeneration + 1,
+  const now = Date.now();
+  const branches: CandidateBranchRun[] = Array.from({ length: config.branchCount }, (_, branchIndex) => ({
+    branchId: randomUUID(),
+    branchIndex,
+    state: branchIndex === 0 ? "pending" : "queued",
+    sequence: 0,
+    eventCount: 1,
+    outputBytes: 0,
+    started: branchIndex === 0,
+    terminal: false,
+    cancelRequested: false,
+    controller: branchIndex === 0 ? new AbortController() : null,
+    deadlineAt: branchIndex === 0 ? now + CANDIDATE_TIMEOUT_MS : 0,
+    startedAt: branchIndex === 0 ? now : null,
+    terminalPromise: null,
+  }));
+  const set: CandidateSetRun = {
+    setId: randomUUID(),
+    generation: pair.candidateSetGeneration + 1,
+    createdAt: now,
     baseEntryId,
     snapshotSequence: snapshot.sequence,
-    deadlineAt: Date.now() + CANDIDATE_TIMEOUT_MS,
+    deadlineAt: now + CANDIDATE_SET_TIMEOUT_MS,
     modelId: config.modelId,
     controller: new AbortController(),
-    sequence: -1,
-    eventCount: 0,
-    outputBytes: 0,
+    branches,
+    requestedTokensPerBranch: config.maxOutputTokens,
+    requestedTokensTotal: config.maxOutputTokens * config.branchCount,
+    totalBytes: 0,
+    totalEvents: config.branchCount,
     started: false,
     startAttempted: false,
-    terminal: false,
+    stopRequested: false,
     keepProvider: false,
+    outputExpired: false,
     completion: null,
   };
-  pair.candidateGeneration = run.generation;
-  pair.candidate = run;
+  pair.candidateSetGeneration = set.generation;
+  pair.candidateSet = set;
   let registeredProviderConfig: unknown = null;
-  const signal = candidateSignal(pair, run);
-  let poll: Promise<void> = Promise.resolve();
+  const snapshotForSet = snapshot;
+  let firstPoll: Promise<void> = Promise.resolve();
   try {
-    await postCandidateEvent(pair, run, "pending");
-    assertCandidateCurrent(pair, run, ctx);
-    poll = monitorCandidate(pair, run);
-    const contextTokens = await listCandidateModels(config, signal);
-    assertCandidateCurrent(pair, run, ctx);
-    const prompt = buildCandidatePrompt(snapshot);
-    const inputTokens = await candidateInputTokenCount(config, prompt, signal);
-    assertCandidateCurrent(pair, run, ctx);
+    await postCandidateSetStart(pair, set);
+    firstPoll = monitorCandidateSet(pair, set, branches[0]);
+    assertCandidateSetCurrent(pair, set, ctx, branches[0]);
+    const setupSignal = candidateSignal(pair, set);
+    const contextTokens = await listCandidateModels(config, setupSignal);
+    assertCandidateSetCurrent(pair, set, ctx);
+    const prompt = buildCandidatePrompt(snapshotForSet);
+    const inputTokens = await candidateInputTokenCount(config, prompt, setupSignal);
+    assertCandidateSetCurrent(pair, set, ctx);
     if (inputTokens + config.maxOutputTokens > contextTokens) {
       throw new CandidateFailure("context_limit");
     }
@@ -938,47 +1266,128 @@ async function startCandidate(pi: ExtensionAPI, rawArgs: string, ctx: ExtensionC
     }
     registeredProviderConfig = ctx.modelRegistry.getRegisteredProviderConfig(CANDIDATE_PROVIDER_ID) ?? null;
     if (!registeredProviderConfig) throw new CandidateFailure("model_unavailable");
-    assertCandidateCurrent(pair, run, ctx);
+    assertCandidateSetCurrent(pair, set, ctx);
     const model = ctx.modelRegistry.find(CANDIDATE_PROVIDER_ID, config.modelId);
     if (!model) throw new CandidateFailure("model_unavailable");
-    const context: Context = { messages: [{ role: "user", content: prompt, timestamp: Date.now() }] };
-    const stream = ctx.modelRegistry.streamSimple(model, context, {
-      signal,
-      timeoutMs: Math.max(1, run.deadlineAt - Date.now()),
-      maxRetries: 0,
-      maxTokens: config.maxOutputTokens,
-      toolChoice: "none",
-      fetch: localOriginFetch(config.origin),
-    });
-    let receivedText = false;
-    for await (const event of stream) {
-      if (run.controller.signal.aborted || pair.controller.signal.aborted) throw signal.reason;
-      if (event.type === "error") throw new CandidateFailure("provider_error");
-      if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
-        throw new CandidateFailure("provider_error");
-      }
-      if (event.type !== "text_delta" || !event.delta) continue;
-      receivedText = true;
-      for (const piece of splitCandidateDelta(event.delta)) {
-        await postCandidateEvent(pair, run, "streaming", piece);
+    const candidateContext: Context = {
+      messages: [{ role: "user", content: prompt, timestamp: set.createdAt }],
+    };
+    for (const branch of set.branches) {
+      if (set.stopRequested || set.controller.signal.aborted || branch.terminal || pair.controller.signal.aborted) break;
+      let poll = branch.branchIndex === 0 ? firstPoll : Promise.resolve();
+      try {
+        if (branch.branchIndex > 0) {
+          applyCandidateSetStatus(set, await readCandidateSetStatus(pair, set));
+          if (set.stopRequested || branch.terminal || branch.state !== "queued") continue;
+          assertCandidateSetCurrent(pair, set, ctx);
+          branch.controller = new AbortController();
+          branch.startedAt = Date.now();
+          branch.deadlineAt = Math.min(set.deadlineAt, branch.startedAt + CANDIDATE_TIMEOUT_MS);
+          await postCandidateBranchEvent(pair, set, branch, "pending");
+          poll = monitorCandidateSet(pair, set, branch);
+        }
+        if (branch.cancelRequested) {
+          await finishCandidateBranch(pair, set, branch, "cancelled", "user_cancelled");
+          continue;
+        }
+        if (branch.controller?.signal.aborted) {
+          const code = branch.errorCode ?? "provider_error";
+          await finishCandidateBranch(pair, set, branch,
+            code === "user_cancelled" || code === "stale_session" ? "cancelled" : "error", code, set.stopRequested);
+          continue;
+        }
+        assertCandidateSetCurrent(pair, set, ctx, branch);
+        const branchSignal = candidateSignal(pair, set, branch);
+        const stream = ctx.modelRegistry.streamSimple(model, candidateContext, {
+          signal: branchSignal,
+          timeoutMs: Math.max(1, Math.min(set.deadlineAt, branch.deadlineAt) - Date.now()),
+          maxRetries: 0,
+          maxTokens: config.maxOutputTokens,
+          toolChoice: "none",
+          fetch: localOriginFetch(config.origin),
+        });
+        let receivedText = false;
+        for await (const event of stream) {
+          assertCandidateSetCurrent(pair, set, ctx, branch);
+          if (branch.controller?.signal.aborted || set.controller.signal.aborted || pair.controller.signal.aborted) {
+            throw branchSignal.reason;
+          }
+          if (event.type === "error") throw new CandidateFailure("provider_error");
+          if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
+            throw new CandidateFailure("provider_error");
+          }
+          if (event.type !== "text_delta" || !event.delta) continue;
+          receivedText = true;
+          for (const piece of splitCandidateDelta(event.delta)) {
+            assertCandidateSetCurrent(pair, set, ctx, branch);
+            await postCandidateBranchEvent(pair, set, branch, "streaming", piece);
+          }
+        }
+        if (!receivedText) throw new CandidateFailure("provider_error");
+        await finishCandidateBranch(pair, set, branch, "completed");
+        ctx.ui.notify("Candidate branch " + (branch.branchIndex + 1) + " is ready in Baobab. It was not written to the Pi session.", "info");
+      } catch (error) {
+        if (error instanceof PairingError && error.status === 409 &&
+            await isQueuedBranchCancelled(pair, set, branch)) continue;
+        const code: CandidateErrorCode = Date.now() >= set.deadlineAt ? "set_timeout" :
+          branch.deadlineAt > 0 && Date.now() >= branch.deadlineAt ? "branch_timeout" :
+          set.errorCode ? set.errorCode :
+          branch.errorCode ? branch.errorCode :
+            set.stopRequested ? "user_cancelled" :
+              branch.cancelRequested ? "user_cancelled" :
+                error instanceof CandidateFailure ? error.code :
+                  error instanceof PairingError && [401, 403, 409, 410].includes(error.status) ? "stale_session" :
+                    error instanceof PairingError && error.status === 413 ? "output_limit" :
+                      error instanceof PairingError ? "endpoint_unavailable" :
+                        branch.controller?.signal.aborted ? "request_timeout" : "provider_error";
+        if (code === "set_timeout" || code === "stale_session") {
+          set.stopRequested = true;
+          set.errorCode = code;
+          set.controller.abort(code);
+        }
+        if (!branch.terminal) {
+          await finishCandidateBranch(pair, set, branch, code === "user_cancelled" || code === "stale_session" ? "cancelled" : "error",
+            code, set.stopRequested || pair.controller.signal.aborted);
+        }
+        if (set.stopRequested || pair.controller.signal.aborted) break;
+      } finally {
+        branch.controller?.abort("branch_finished");
+        await poll.catch(() => undefined);
       }
     }
-    if (!receivedText) throw new CandidateFailure("provider_error");
-    await finishCandidate(pair, run, "completed");
-    ctx.ui.notify("The candidate is ready in Baobab. It was not written to the Pi session.", "info");
+    if (set.stopRequested && set.started) {
+      for (const branch of set.branches) {
+        if (branch.state === "queued" && !branch.terminal) {
+          await finishCandidateBranch(pair, set, branch, "cancelled", "user_cancelled", true);
+        }
+      }
+    }
   } catch (error) {
-    if (!run.terminal) {
-      const code: CandidateErrorCode = error instanceof CandidateFailure ? error.code :
+    const code: CandidateErrorCode = Date.now() >= set.deadlineAt ? "set_timeout" :
+      error instanceof CandidateFailure ? error.code :
         error instanceof PairingError && [401, 403, 409, 410].includes(error.status) ? "stale_session" :
           error instanceof PairingError && error.status === 413 ? "output_limit" :
-            error instanceof PairingError ? "endpoint_unavailable" :
-            signal.aborted ? "request_timeout" : "provider_error";
-      await finishCandidate(pair, run, "error", code);
-      if (!pair.controller.signal.aborted) ctx.ui.notify("Candidate generation ended. Check Baobab for the status.", "warning");
+            error instanceof PairingError ? "endpoint_unavailable" : "provider_error";
+    set.stopRequested = true;
+    set.errorCode = code;
+    set.controller.abort(code);
+    if (!set.started) {
+      await finishCandidateBranch(pair, set, branches[0], "error", code, true);
+    } else {
+      for (const branch of set.branches) {
+        if (!branch.terminal) {
+          await finishCandidateBranch(pair, set, branch,
+            branch.state === "queued" ? "cancelled" : "error",
+            code,
+            true);
+        }
+      }
     }
+    if (!pair.controller.signal.aborted) ctx.ui.notify("Candidate set ended. Check Baobab for branch status.", "warning");
   } finally {
-    run.controller.abort("candidate_finished");
-    if (registeredProviderConfig && !run.keepProvider && ctx.model?.provider !== CANDIDATE_PROVIDER_ID &&
+    set.controller.abort("candidate_set_finished");
+    for (const branch of set.branches) branch.controller?.abort("candidate_set_finished");
+    if (registeredProviderConfig && !set.keepProvider && ctx.model?.provider !== CANDIDATE_PROVIDER_ID &&
         ctx.modelRegistry.getRegisteredProviderConfig(CANDIDATE_PROVIDER_ID) === registeredProviderConfig) {
       try {
         pi.unregisterProvider(CANDIDATE_PROVIDER_ID);
@@ -986,8 +1395,8 @@ async function startCandidate(pi: ExtensionAPI, rawArgs: string, ctx: ExtensionC
         ctx.ui.notify("Pi kept the temporary candidate provider registered. It was not selected by this command.", "warning");
       }
     }
-    await poll.catch(() => undefined);
-    if (pair.candidate === run) pair.candidate = null;
+    await firstPoll.catch(() => undefined);
+    if (pair.candidateSet === set) pair.candidateSet = null;
   }
 }
 
@@ -1003,17 +1412,17 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
       else if (command === "status") reportStatus(ctx);
       else if (command === "candidate") {
         const pairBefore = activePair;
-        const candidateBefore = pairBefore?.candidate ?? null;
+        const candidateSetBefore = pairBefore?.candidateSet ?? null;
         const operation = startCandidate(pi, commandArgs, ctx);
-        const candidateAfter = pairBefore?.candidate ?? null;
-        if (!candidateBefore && candidateAfter && activePair === pairBefore && candidateAfter.completion === null) {
-          candidateAfter.completion = operation;
+        const candidateSetAfter = pairBefore?.candidateSet ?? null;
+        if (!candidateSetBefore && candidateSetAfter && activePair === pairBefore && candidateSetAfter.completion === null) {
+          candidateSetAfter.completion = operation;
         }
         void operation.catch(() => undefined);
       }
       else if (command === "cancel") {
-        if (activePair) await cancelCandidate(activePair, "user_cancelled");
-        ctx.ui.notify("Candidate output was cancelled.", "info");
+        if (activePair) await cancelCandidateSet(activePair, "user_cancelled");
+        ctx.ui.notify("The candidate set was stopped.", "info");
       }
       else if (command === "disable") {
         await stopPair("user_disabled", true);
@@ -1044,14 +1453,14 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
 
   pi.on("session_tree", async (_event, ctx) => {
     if (activePair) {
-      await cancelCandidate(activePair, "stale_session");
+      await cancelCandidateSet(activePair, "stale_session");
       queueSnapshot(activePair, ctx, "idle");
     }
   });
 
   pi.on("turn_start", async (_event, ctx) => {
     if (activePair?.approved) {
-      await cancelCandidate(activePair, "stale_session");
+      await cancelCandidateSet(activePair, "stale_session");
       queueSnapshot(activePair, ctx, "running");
     }
   });
@@ -1066,14 +1475,14 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
 
   pi.on("session_compact", async (_event, ctx) => {
     if (activePair) {
-      await cancelCandidate(activePair, "stale_session");
+      await cancelCandidateSet(activePair, "stale_session");
       queueSnapshot(activePair, ctx, "idle");
     }
   });
 
   pi.on("model_select", (event) => {
-    if (activePair?.candidate) {
-      activePair.candidate.keepProvider = event.model.provider === CANDIDATE_PROVIDER_ID;
+    if (activePair?.candidateSet) {
+      activePair.candidateSet.keepProvider = event.model.provider === CANDIDATE_PROVIDER_ID;
     }
   });
 

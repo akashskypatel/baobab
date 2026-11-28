@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { PiCandidate, PiCandidateEvent, PiPairingClaim, PiSessionSnapshot } from '../types/piSession';
+import type { PiCandidateBranch, PiCandidateSet, PiCandidateSetEvent, PiPairingClaim, PiSessionSnapshot } from '../types/piSession';
 
 export type PiSessionConnection = 'unpaired' | 'connecting' | 'connected' | 'disconnected' | 'expired' | 'revoked';
 
@@ -9,17 +9,52 @@ interface PiSessionState {
   bridgeId: string | null;
   sessionId: string | null;
   pairEpoch: string | null;
-  candidateGeneration: number;
+  candidateSetGeneration: number;
   connection: PiSessionConnection;
   snapshot: PiSessionSnapshot | null;
-  candidate: PiCandidate | null;
+  candidateSet: PiCandidateSet | null;
   lastReceivedAt: number | null;
   error: string | null;
   setPairing: (claim: PiPairingClaim) => void;
   setSnapshot: (snapshot: PiSessionSnapshot) => void;
-  setCandidateEvent: (event: PiCandidateEvent) => void;
+  setCandidateEvent: (event: PiCandidateSetEvent) => void;
   setConnection: (connection: PiSessionConnection, error?: string | null, pairingId?: string) => void;
   clearPairing: (connection?: 'unpaired' | 'expired' | 'revoked', pairingId?: string) => void;
+}
+
+const TERMINAL_BRANCH_STATES = new Set(['completed', 'cancelled', 'error']);
+const TERMINAL_SET_STATES = new Set(['completed', 'stopped', 'error']);
+const MAX_BRANCH_BYTES = 64 * 1024;
+const MAX_SET_BYTES = 128 * 1024;
+const MAX_BRANCH_EVENTS = 1024;
+const MAX_SET_EVENTS = 2048;
+
+function branchFromEvent(event: PiCandidateSetEvent, previous?: PiCandidateBranch): PiCandidateBranch {
+  return {
+    branchId: event.branchId,
+    branchIndex: event.branchIndex,
+    sequence: event.branchSequence,
+    state: event.state,
+    cancelRequested: event.cancelRequested,
+    text: event.outputExpired ? '' : event.replay ? event.text ?? '' :
+      event.delta !== undefined ? (previous?.text ?? '') + event.delta : previous?.text ?? '',
+    ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+  };
+}
+
+function eventMatchesSet(event: PiCandidateSetEvent, set: PiCandidateSet): boolean {
+  return event.setId === set.setId &&
+    event.setGeneration === set.generation &&
+    event.pairingId === set.pairingId &&
+    event.bridgeId === set.bridgeId &&
+    event.sessionId === set.sessionId &&
+    event.pairEpoch === set.pairEpoch &&
+    event.baseEntryId === set.baseEntryId &&
+    event.snapshotSequence === set.snapshotSequence &&
+    event.branchCount === set.branchCount &&
+    event.modelId === set.modelId &&
+    event.requestedTokensPerBranch === set.requestedTokensPerBranch &&
+    event.requestedTokensTotal === set.requestedTokensTotal;
 }
 
 export const usePiSessionStore = create<PiSessionState>((set) => ({
@@ -28,10 +63,10 @@ export const usePiSessionStore = create<PiSessionState>((set) => ({
   bridgeId: null,
   sessionId: null,
   pairEpoch: null,
-  candidateGeneration: 0,
+  candidateSetGeneration: 0,
   connection: 'unpaired',
   snapshot: null,
-  candidate: null,
+  candidateSet: null,
   lastReceivedAt: null,
   error: null,
   setPairing: (claim) => set({
@@ -40,10 +75,10 @@ export const usePiSessionStore = create<PiSessionState>((set) => ({
     bridgeId: claim.bridgeId,
     sessionId: claim.sessionId,
     pairEpoch: claim.pairEpoch,
-    candidateGeneration: 0,
+    candidateSetGeneration: 0,
     connection: 'connecting',
     snapshot: null,
-    candidate: null,
+    candidateSet: null,
     lastReceivedAt: null,
     error: null,
   }),
@@ -52,9 +87,14 @@ export const usePiSessionStore = create<PiSessionState>((set) => ({
         snapshot.sessionId !== state.sessionId || snapshot.pairEpoch !== state.pairEpoch) return state;
     if (state.snapshot && state.snapshot.pairingId === snapshot.pairingId &&
         state.snapshot.sequence >= snapshot.sequence) return state;
+    const candidateSet = state.candidateSet &&
+      (state.candidateSet.snapshotSequence !== snapshot.sequence ||
+        state.candidateSet.baseEntryId !== snapshot.entries[snapshot.entries.length - 1]?.id)
+      ? null
+      : state.candidateSet;
     return {
       snapshot,
-      candidate: state.candidate && state.candidate.snapshotSequence !== snapshot.sequence ? null : state.candidate,
+      candidateSet,
       lastReceivedAt: Date.now(),
       error: snapshot.state === 'sync_limited' ? 'This active branch exceeds the sync limit.' : null,
     };
@@ -64,61 +104,64 @@ export const usePiSessionStore = create<PiSessionState>((set) => ({
         event.sessionId !== state.sessionId || event.pairEpoch !== state.pairEpoch || !state.snapshot ||
         event.snapshotSequence !== state.snapshot.sequence ||
         event.baseEntryId !== state.snapshot.entries[state.snapshot.entries.length - 1]?.id ||
-        event.generation < state.candidateGeneration) return state;
-    const previous = state.candidate;
-    if (event.replay) {
-      if (previous && previous.generation === event.generation && previous.candidateId !== event.candidateId) return state;
-      if (previous && previous.generation === event.generation && event.sequence < previous.sequence) return state;
-      if (previous && previous.generation === event.generation &&
-          ['completed', 'cancelled', 'error'].includes(previous.state) && event.state !== previous.state) return state;
-      if (typeof event.text !== 'string') return state;
-      return {
-        candidateGeneration: Math.max(state.candidateGeneration, event.generation),
-        candidate: {
-          pairingId: event.pairingId,
-          bridgeId: event.bridgeId,
-          sessionId: event.sessionId,
-          pairEpoch: event.pairEpoch,
-          candidateId: event.candidateId,
-          generation: event.generation,
-          baseEntryId: event.baseEntryId,
-          snapshotSequence: event.snapshotSequence,
-          sequence: event.sequence,
-          state: event.state,
-          modelId: event.modelId,
-          text: event.text,
-          ...(event.errorCode ? { errorCode: event.errorCode } : {}),
-        },
-      };
+        event.setGeneration < state.candidateSetGeneration) return state;
+    let current = state.candidateSet;
+    if (event.setGeneration > state.candidateSetGeneration) {
+      if (event.branchIndex !== 0 || (event.state !== 'pending' && !event.replay)) return state;
+      current = null;
+    } else if (!current || !eventMatchesSet(event, current)) {
+      return state;
     }
-    if (event.generation > state.candidateGeneration) {
-      if (event.state !== 'pending' || event.sequence !== 0) return state;
-    } else if (previous) {
-      if (previous.generation !== event.generation || previous.candidateId !== event.candidateId ||
-          event.sequence <= previous.sequence || ['completed', 'cancelled', 'error'].includes(previous.state)) return state;
-      if (event.sequence !== previous.sequence + 1) {
-        return { candidate: { ...previous, state: 'error', errorCode: 'stale_session' } };
+    if (current && TERMINAL_SET_STATES.has(current.setState) &&
+        (event.setState !== current.setState || !event.replay)) return state;
+    if (current && eventMatchesSet(event, current) && current.outputExpired && !event.outputExpired) return state;
+    const existingAtIndex = current?.branches.find((branch) => branch.branchIndex === event.branchIndex);
+    if (existingAtIndex && existingAtIndex.branchId !== event.branchId) return state;
+    if (current?.stopRequested && !event.setStopRequested) return state;
+    if ((event.setStopRequested || event.cancelRequested || event.outputExpired) && event.delta !== undefined) return state;
+    if (event.outputExpired && (!event.replay || event.text !== '')) return state;
+    const existing = current?.branches.find((branch) => branch.branchId === event.branchId);
+    if (existing && existing.branchIndex !== event.branchIndex) return state;
+    if (!existing && event.branchIndex > 0 && !event.replay &&
+        (event.state !== 'queued' || event.branchSequence !== 0)) return state;
+    if (existing) {
+      if (event.branchSequence < existing.sequence) return state;
+      if (event.branchSequence === existing.sequence) {
+        if (!event.replay || event.state !== existing.state) return state;
+      } else {
+        if (TERMINAL_BRANCH_STATES.has(existing.state) ||
+            (!event.replay && event.branchSequence !== existing.sequence + 1)) return state;
       }
-    } else return state;
-    const text = event.state === 'pending' ? '' : previous?.candidateId === event.candidateId
-      ? previous.text + (event.delta ?? '')
-      : event.delta ?? '';
-    if (new TextEncoder().encode(text).byteLength > 64 * 1024) return state;
+    }
+    if (existing?.cancelRequested && !event.cancelRequested && !TERMINAL_BRANCH_STATES.has(event.state)) return state;
+    const branch = branchFromEvent(event, existing);
+    let branches = [...(current?.branches ?? []).filter((item) => item.branchId !== event.branchId), branch]
+      .sort((left, right) => left.branchIndex - right.branchIndex);
+    if (event.outputExpired) branches = branches.map((item) => ({ ...item, text: '' }));
+    const branchBytes = new TextEncoder().encode(branch.text).byteLength;
+    const totalBytes = branches.reduce((total, item) => total + new TextEncoder().encode(item.text).byteLength, 0);
+    const totalEvents = branches.reduce((total, item) => total + item.sequence + 1, 0);
+    if (branchBytes > MAX_BRANCH_BYTES || totalBytes > MAX_SET_BYTES ||
+        event.branchSequence >= MAX_BRANCH_EVENTS || totalEvents > MAX_SET_EVENTS) return state;
     return {
-      candidateGeneration: Math.max(state.candidateGeneration, event.generation),
-      candidate: {
+      candidateSetGeneration: Math.max(state.candidateSetGeneration, event.setGeneration),
+      candidateSet: {
         pairingId: event.pairingId,
         bridgeId: event.bridgeId,
         sessionId: event.sessionId,
         pairEpoch: event.pairEpoch,
-        candidateId: event.candidateId,
-        generation: event.generation,
+        setId: event.setId,
+        generation: event.setGeneration,
         baseEntryId: event.baseEntryId,
         snapshotSequence: event.snapshotSequence,
-        sequence: event.sequence,
-        state: event.state,
+        branchCount: event.branchCount,
+        setState: event.setState,
+        stopRequested: event.setStopRequested,
+        outputExpired: event.outputExpired || current?.outputExpired === true,
         modelId: event.modelId,
-        text,
+        requestedTokensPerBranch: event.requestedTokensPerBranch,
+        requestedTokensTotal: event.requestedTokensTotal,
+        branches,
         ...(event.errorCode ? { errorCode: event.errorCode } : {}),
       },
     };
@@ -135,10 +178,10 @@ export const usePiSessionStore = create<PiSessionState>((set) => ({
       bridgeId: null,
       sessionId: null,
       pairEpoch: null,
-      candidateGeneration: 0,
+      candidateSetGeneration: 0,
       connection,
       snapshot: null,
-      candidate: null,
+      candidateSet: null,
       lastReceivedAt: null,
       error: null,
     };

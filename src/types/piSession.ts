@@ -29,7 +29,8 @@ export interface PiPairingClaim {
   scope: 'visible-branch-and-turn-text';
 }
 
-export type PiCandidateState = 'pending' | 'streaming' | 'completed' | 'cancelled' | 'error';
+export type PiCandidateSetState = 'active' | 'stopping' | 'completed' | 'stopped' | 'error';
+export type PiCandidateBranchState = 'queued' | 'pending' | 'streaming' | 'completed' | 'cancelled' | 'error';
 
 export type PiCandidateErrorCode =
   | 'endpoint_unavailable'
@@ -39,45 +40,70 @@ export type PiCandidateErrorCode =
   | 'provider_error'
   | 'output_limit'
   | 'request_timeout'
+  | 'branch_timeout'
+  | 'set_timeout'
   | 'stale_session'
   | 'user_cancelled';
 
-export interface PiCandidateEvent {
+export interface PiCandidateSetEvent {
   type: 'candidate';
   pairingId: string;
   bridgeId: string;
   sessionId: string;
   pairEpoch: string;
-  candidateId: string;
-  generation: number;
+  setId: string;
+  setGeneration: number;
   baseEntryId: string;
   snapshotSequence: number;
-  sequence: number;
-  state: PiCandidateState;
+  branchId: string;
+  branchIndex: number;
+  branchCount: 1 | 2;
+  branchSequence: number;
+  setState: PiCandidateSetState;
+  state: PiCandidateBranchState;
+  setStopRequested: boolean;
+  outputExpired: boolean;
+  cancelRequested: boolean;
   modelId: string;
+  requestedTokensPerBranch: number;
+  requestedTokensTotal: number;
   delta?: string;
   text?: string;
   errorCode?: PiCandidateErrorCode;
   replay?: boolean;
 }
 
-export interface PiCandidate {
+export interface PiCandidateBranch {
+  branchId: string;
+  branchIndex: number;
+  sequence: number;
+  state: PiCandidateBranchState;
+  cancelRequested: boolean;
+  text: string;
+  errorCode?: PiCandidateErrorCode;
+}
+
+export interface PiCandidateSet {
   pairingId: string;
   bridgeId: string;
   sessionId: string;
   pairEpoch: string;
-  candidateId: string;
+  setId: string;
   generation: number;
   baseEntryId: string;
   snapshotSequence: number;
-  sequence: number;
-  state: PiCandidateState;
+  branchCount: 1 | 2;
+  setState: PiCandidateSetState;
+  stopRequested: boolean;
+  outputExpired: boolean;
   modelId: string;
-  text: string;
+  requestedTokensPerBranch: number;
+  requestedTokensTotal: number;
+  branches: PiCandidateBranch[];
   errorCode?: PiCandidateErrorCode;
 }
 
 export type PiSessionStreamEvent =
   | { type: 'snapshot'; snapshot: PiSessionSnapshot }
   | { type: 'revoked'; pairingId: string; reason: string }
-  | PiCandidateEvent;
+  | PiCandidateSetEvent;

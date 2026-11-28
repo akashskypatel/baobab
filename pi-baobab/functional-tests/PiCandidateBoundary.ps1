@@ -8,7 +8,8 @@ param(
   [int]$LlamaPort = 9931,
   [ValidateRange(1, 32)][int]$OutputTokens = 32,
   [switch]$KeepTemporaryFiles,
-  [switch]$ControlsOnly
+  [switch]$ControlsOnly,
+  [switch]$SyntheticStreamingOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,7 @@ $script:tempPrefix = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd([System.IO
 $script:configDir = Join-Path $script:tempRoot 'pi-config'
 $script:sessionDir = Join-Path $script:tempRoot 'pi-sessions'
 $script:projectDir = Join-Path $script:tempRoot 'project'
-$script:providerProbeExtensionPath = Join-Path $script:projectDir 'AGENT_provider_probe.mjs'
+$script:providerProbeExtensionPath = Join-Path $script:projectDir 'AGENT_provider_probe.ts'
 $script:fixturePath = Join-Path $script:tempRoot 'synthetic-session.jsonl'
 $script:evidenceDir = Join-Path $env:USERPROFILE ('.codex\evidence\AGENT_pi-candidate-' + [guid]::NewGuid().ToString('N'))
 $script:processBefore = Join-Path $script:evidenceDir 'process-before.csv'
@@ -40,6 +41,7 @@ $script:syntheticPairs = [System.Collections.Generic.List[object]]::new()
 $script:runnerEvents = [System.Collections.Generic.List[object]]::new()
 $script:apiRequestDiagnostics = [System.Collections.Generic.List[object]]::new()
 $script:success = $false
+$script:claimRevoked = $false
 $script:phase = 'initialize'
 $script:primaryFailurePhase = $null
 $script:primaryFailure = $null
@@ -47,6 +49,7 @@ $script:cleanupFailures = [System.Collections.Generic.List[string]]::new()
 $script:clientHeartbeatDueAt = [DateTime]::MaxValue
 $script:freeMemoryBytes = 0L
 $script:controlsOnly = [bool]$ControlsOnly
+$script:syntheticStreamingOnly = [bool]$SyntheticStreamingOnly
 $script:rateLimitWindowSeconds = 60
 $script:rateLimitSafetyMarginSeconds = 2
 
@@ -71,6 +74,7 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
     private int completionCount;
     private int templateCount;
     private int streamingRequestCount;
+    private int rejectedStreamCount;
     private int abortedStreamCount;
     private int completedStreamCount;
     private int streamFailureCount;
@@ -91,6 +95,7 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
     public int CompletionCount { get { return Interlocked.CompareExchange(ref completionCount, 0, 0); } }
     public int TemplateCount { get { return Interlocked.CompareExchange(ref templateCount, 0, 0); } }
     public int StreamingRequestCount { get { return Interlocked.CompareExchange(ref streamingRequestCount, 0, 0); } }
+    public int RejectedStreamCount { get { return Interlocked.CompareExchange(ref rejectedStreamCount, 0, 0); } }
     public int AbortedStreamCount { get { return Interlocked.CompareExchange(ref abortedStreamCount, 0, 0); } }
     public int CompletedStreamCount { get { return Interlocked.CompareExchange(ref completedStreamCount, 0, 0); } }
     public int StreamFailureCount { get { return Interlocked.CompareExchange(ref streamFailureCount, 0, 0); } }
@@ -150,7 +155,7 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
             Redirect(context);
             return;
         }
-        if (mode == "stream" && path == "/v1/chat/completions")
+        if ((mode == "stream" || mode == "branch-failure" || mode == "stall") && path == "/v1/chat/completions")
         {
             StreamCompletion(context);
             return;
@@ -229,13 +234,28 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
             context.Response.Close();
             return;
         }
-        Interlocked.Increment(ref streamingRequestCount);
+        int requestNumber = Interlocked.Increment(ref streamingRequestCount);
+        if (mode == "branch-failure" && requestNumber == 1)
+        {
+            Interlocked.Increment(ref rejectedStreamCount);
+            Write(context, 503, "{\"error\":{\"message\":\"synthetic branch failure\"}}");
+            return;
+        }
         context.Response.StatusCode = 200;
         context.Response.ContentType = "text/event-stream";
         context.Response.SendChunked = true;
         context.Response.KeepAlive = true;
         try
         {
+            if (mode == "stall")
+            {
+                while (!stopping)
+                {
+                    WriteStreamComment(context);
+                    Thread.Sleep(250);
+                }
+                return;
+            }
             for (int index = 0; index < requestedTokens && !stopping; index++)
             {
                 WriteStreamFrame(context, "{\"id\":\"agent-synthetic\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"" + modelId + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}");
@@ -275,6 +295,13 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
     private void WriteStreamFrame(HttpListenerContext context, string json)
     {
         byte[] frame = Encoding.UTF8.GetBytes("data: " + json + "\n\n");
+        context.Response.OutputStream.Write(frame, 0, frame.Length);
+        context.Response.OutputStream.Flush();
+    }
+
+    private void WriteStreamComment(HttpListenerContext context)
+    {
+        byte[] frame = Encoding.UTF8.GetBytes(": synthetic wait\n\n");
         context.Response.OutputStream.Write(frame, 0, frame.Length);
         context.Response.OutputStream.Flush();
     }
@@ -338,15 +365,16 @@ function New-RunnerResultRecord([string]$Status, [string]$Phase, [string]$Primar
     cleanupFailures = $script:cleanupFailures.ToArray()
     temporaryRoot = $script:tempRoot
     freePhysicalMemoryBytes = $script:freeMemoryBytes
-    executionMode = if ($script:controlsOnly) { 'controls-only synthetic state; no model server' } else { 'bounded F16 candidate run' }
-    serverProfile = if ($script:controlsOnly) { 'not used' } else { 'CPU-only, one slot, context 512, output at most 32 tokens' }
+    claimRevokedBeforeCleanup = $script:claimRevoked
+    executionMode = if ($script:controlsOnly) { 'controls-only synthetic state; no model server' } elseif ($script:syntheticStreamingOnly) { 'synthetic streaming scenarios; no model server' } else { 'bounded F16 candidate run' }
+    serverProfile = if ($script:controlsOnly -or $script:syntheticStreamingOnly) { 'not used' } else { 'CPU-only, one slot, context 512, output at most 32 tokens' }
     ownedProcesses = $script:owned.ToArray()
     runnerEvents = $script:runnerEvents.ToArray()
     apiRequestDiagnostics = $script:apiRequestDiagnostics.ToArray()
   }
 }
 
-function Add-RunnerEvent([string]$Kind, [string]$State = '', [string]$Method = '', [string]$Outcome = '', [string]$Command = '', [int]$Generation = -1, [int]$Sequence = -1, [bool]$Replay = $false, [string]$ProviderState = '', [string]$OwnershipCheck = '', [string]$ReplacementCheck = '', [string]$WarningCode = '') {
+function Add-RunnerEvent([string]$Kind, [string]$State = '', [string]$Method = '', [string]$Outcome = '', [string]$Command = '', [int]$Generation = -1, [int]$Sequence = -1, [bool]$Replay = $false, [string]$ProviderState = '', [string]$OwnershipCheck = '', [string]$ReplacementCheck = '', [string]$WarningCode = '', [int]$BranchIndex = -1, [string]$StateRaceCheck = '') {
   $entry = [ordered]@{ atUtc = [DateTime]::UtcNow.ToString('o'); phase = $script:phase; kind = $Kind }
   if ($State) { $entry.state = $State }
   if ($Method) { $entry.method = $Method }
@@ -359,6 +387,8 @@ function Add-RunnerEvent([string]$Kind, [string]$State = '', [string]$Method = '
   if ($OwnershipCheck) { $entry.ownershipCheck = $OwnershipCheck }
   if ($ReplacementCheck) { $entry.replacementCheck = $ReplacementCheck }
   if ($WarningCode) { $entry.warningCode = $WarningCode }
+  if ($BranchIndex -ge 0) { $entry.branchIndex = $BranchIndex }
+  if ($StateRaceCheck) { $entry.stateRaceCheck = $StateRaceCheck }
   $script:runnerEvents.Add($entry)
 }
 
@@ -380,18 +410,22 @@ function Record-PiRpcMetadata($Record) {
     $ownershipCheck = ''
     $replacementCheck = ''
     $warningCode = ''
+    $stateRaceCheck = ''
     if ($Record.method -eq 'notify' -and $Record.message -is [string]) {
       if ($Record.message -match '^AGENT_PROVIDER_STATE:(present|absent)$') { $providerState = $Matches[1] }
       elseif ($Record.message -match '^AGENT_PROVIDER_OWNERSHIP:(refresh-stable|refresh-changed):(replacement-changed|replacement-same):(cleanup-removed|cleanup-present)$') { $ownershipCheck = $Matches[0] }
       elseif ($Record.message -match '^AGENT_PROVIDER_REPLACEMENT:(registered|already-present|cleanup-removed|cleanup-present)$') { $replacementCheck = $Matches[0] }
-      elseif ($Record.message -ceq 'A candidate is already active for this Pi session.') { $warningCode = 'candidate_already_active' }
+      elseif ($Record.message -ceq 'A candidate set is already active for this Pi session.') { $warningCode = 'candidate_set_already_active' }
       elseif ($Record.message -ceq 'The Baobab candidate provider is already in use. No provider was replaced.') { $warningCode = 'provider_already_in_use' }
       elseif ($Record.message -ceq 'Pair this Pi session before starting a candidate.') { $warningCode = 'session_not_paired' }
       elseif ($Record.message -ceq 'Wait for an idle, current Pi snapshot before starting a candidate.') { $warningCode = 'snapshot_not_current' }
       elseif ($Record.message -ceq 'The Pi branch changed. Wait for Baobab to receive the current snapshot, then try again.') { $warningCode = 'branch_changed' }
       elseif ($Record.message -ceq 'Candidate generation ended. Check Baobab for the status.') { $warningCode = 'candidate_generation_ended' }
+      elseif ($Record.message -ceq 'Candidate set ended. Check Baobab for branch status.') { $warningCode = 'candidate_set_ended' }
+      elseif ($Record.message -ceq 'The candidate set was stopped.') { $warningCode = 'candidate_set_stopped' }
+      elseif ($Record.message -ceq 'AGENT_CANDIDATE_STATUS_RACE:status-ack-monotonic') { $stateRaceCheck = 'status-ack-monotonic' }
     }
-    Add-RunnerEvent 'pi_extension_ui' -State $notifyType -Method $method -ProviderState $providerState -OwnershipCheck $ownershipCheck -ReplacementCheck $replacementCheck -WarningCode $warningCode
+    Add-RunnerEvent 'pi_extension_ui' -State $notifyType -Method $method -ProviderState $providerState -OwnershipCheck $ownershipCheck -ReplacementCheck $replacementCheck -WarningCode $warningCode -StateRaceCheck $stateRaceCheck
     return
   }
   if ($Record.type -eq 'extension_ui_response') {
@@ -401,13 +435,14 @@ function Record-PiRpcMetadata($Record) {
 }
 
 function Record-CandidateMetadata($CandidateEvent) {
-  $state = if ($CandidateEvent.state -in @('pending', 'streaming', 'completed', 'cancelled', 'error')) { [string]$CandidateEvent.state } else { 'other' }
-  $generation = if ($CandidateEvent.generation -is [int] -or $CandidateEvent.generation -is [long]) { [int]$CandidateEvent.generation } else { -1 }
-  $sequence = if ($CandidateEvent.sequence -is [int] -or $CandidateEvent.sequence -is [long]) { [int]$CandidateEvent.sequence } else { -1 }
-  Add-RunnerEvent 'candidate_sse' -State $state -Generation $generation -Sequence $sequence -Replay ($CandidateEvent.replay -eq $true)
+  $state = if ($CandidateEvent.state -in @('queued', 'pending', 'streaming', 'completed', 'cancelled', 'error')) { [string]$CandidateEvent.state } else { 'other' }
+  $generation = if ($CandidateEvent.setGeneration -is [int] -or $CandidateEvent.setGeneration -is [long]) { [int]$CandidateEvent.setGeneration } else { -1 }
+  $sequence = if ($CandidateEvent.branchSequence -is [int] -or $CandidateEvent.branchSequence -is [long]) { [int]$CandidateEvent.branchSequence } else { -1 }
+  $branchIndex = if ($CandidateEvent.branchIndex -is [int] -or $CandidateEvent.branchIndex -is [long]) { [int]$CandidateEvent.branchIndex } else { -1 }
+  Add-RunnerEvent 'candidate_sse' -State $state -Generation $generation -Sequence $sequence -BranchIndex $branchIndex -Replay ($CandidateEvent.replay -eq $true)
 }
 
-function Invoke-PiProviderProbe([string]$Action, [string]$ExpectedOwnership = '', [string]$ExpectedProviderState = '', [string]$ExpectedReplacement = '') {
+function Invoke-PiProviderProbe([string]$Action, [string]$ExpectedOwnership = '', [string]$ExpectedProviderState = '', [string]$ExpectedReplacement = '', [string]$ExpectedStateRace = '') {
   $eventStart = $script:runnerEvents.Count
   Invoke-PiPrompt "/baobab-provider-probe $Action"
   $stateResponse = Invoke-RpcResponse @{ type = 'get_state' }
@@ -427,6 +462,11 @@ function Invoke-PiProviderProbe([string]$Action, [string]$ExpectedOwnership = ''
     $observed = @($events | Where-Object { $_.replacementCheck })
     Assert-Equal $observed.Count 1 'Pi did not return one candidate provider replacement result.'
     Assert-Equal $observed[0].replacementCheck $ExpectedReplacement 'The candidate provider replacement result was unexpected.'
+  }
+  if ($ExpectedStateRace) {
+    $observed = @($events | Where-Object { $_.stateRaceCheck })
+    Assert-Equal $observed.Count 1 'Pi did not return one candidate state-race result.'
+    Assert-Equal $observed[0].stateRaceCheck $ExpectedStateRace 'The candidate state-race result was unexpected.'
   }
 }
 
@@ -463,6 +503,12 @@ function Test-PiCandidateProviderCollision([int]$Generation) {
   Invoke-PiProviderProbe 'catalog' '' 'absent'
 }
 
+function Test-PiCandidateStatusRace {
+  $script:phase = 'candidate-status-ack-monotonic'
+  Invoke-PiProviderProbe 'status-race' '' '' '' 'status-ack-monotonic'
+  Add-RunnerEvent 'candidate_state_race' -State 'monotonic' -Outcome 'delayed_status_and_ack_preserved_cancel_terminal_and_counters' -StateRaceCheck 'status-ack-monotonic'
+}
+
 function Add-TaskProcessDescendants([int]$RootProcessId, [string]$Role) {
   $known = [System.Collections.Generic.HashSet[int]]::new()
   foreach ($record in $script:owned) { [void]$known.Add([int]$record.ProcessId) }
@@ -486,8 +532,9 @@ function Get-Sha256([string]$Value) {
   return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
 }
 
-function Get-PiProviderProbeSource {
-  return @'
+function Get-PiProviderProbeSource([string]$CandidateModuleUri) {
+  $source = @'
+import { applyCandidateBranchAcknowledgment, applyCandidateSetStatus } from "__CANDIDATE_MODULE_URI__";
 const candidateProviderId = "baobab-local-llama-candidate";
 const ownershipProviderId = "baobab-ownership-probe";
 let candidateReplacementConfig;
@@ -516,6 +563,61 @@ export default function register(pi) {
     handler: async (args, ctx) => {
       const action = args.trim();
       const registry = ctx.modelRegistry;
+      if (action === "status-race") {
+        const startedAt = Date.now();
+        const branch = {
+          branchId: "synthetic-branch-one", branchIndex: 0, state: "streaming", sequence: 1,
+          eventCount: 2, outputBytes: 1, started: true, terminal: false, cancelRequested: false,
+          controller: null, deadlineAt: startedAt + 120000, startedAt, errorCode: undefined,
+        };
+        const sibling = {
+          branchId: "synthetic-branch-two", branchIndex: 1, state: "queued", sequence: 0,
+          eventCount: 1, outputBytes: 0, started: false, terminal: false, cancelRequested: false,
+          controller: null, deadlineAt: 0, startedAt: null, errorCode: undefined,
+        };
+        const set = {
+          setId: "synthetic-candidate-set", generation: 1, deadlineAt: startedAt + 240000,
+          totalBytes: 1, totalEvents: 3, outputExpired: false, stopRequested: false, errorCode: undefined,
+          branches: [branch, sibling],
+        };
+        applyCandidateBranchAcknowledgment(set, branch, 2, "streaming", 3);
+        applyCandidateSetStatus(set, {
+          setId: set.setId, generation: set.generation, state: "active", stopRequested: false,
+          outputExpired: false, deadlineAt: set.deadlineAt, totalBytes: 1, eventCount: 3,
+          branches: [
+            { branchId: branch.branchId, branchIndex: 0, state: "streaming", sequence: 1, eventCount: 2, byteLength: 1, startedAt, cancelRequested: false },
+            { branchId: sibling.branchId, branchIndex: 1, state: "queued", sequence: 0, eventCount: 1, byteLength: 0, startedAt: null, cancelRequested: false },
+          ],
+        });
+        const delayedStatusIgnored = branch.sequence === 2 && branch.state === "streaming" &&
+          branch.eventCount === 3 && branch.outputBytes === 4 && set.totalEvents === 4 && set.totalBytes === 4;
+        applyCandidateSetStatus(set, {
+          setId: set.setId, generation: set.generation, state: "active", stopRequested: false,
+          outputExpired: false, deadlineAt: set.deadlineAt, totalBytes: 4, eventCount: 5,
+          branches: [
+            { branchId: branch.branchId, branchIndex: 0, state: "streaming", sequence: 3, eventCount: 4, byteLength: 4, startedAt, cancelRequested: true },
+            { branchId: sibling.branchId, branchIndex: 1, state: "queued", sequence: 0, eventCount: 1, byteLength: 0, startedAt: null, cancelRequested: false },
+          ],
+        });
+        applyCandidateBranchAcknowledgment(set, branch, 2, "streaming", 3);
+        const delayedAckPreservedCancel = branch.sequence === 3 && branch.cancelRequested &&
+          branch.eventCount === 4 && branch.outputBytes === 4 && set.totalEvents === 5 && set.totalBytes === 4;
+        applyCandidateSetStatus(set, {
+          setId: set.setId, generation: set.generation, state: "active", stopRequested: false,
+          outputExpired: false, deadlineAt: set.deadlineAt, totalBytes: 4, eventCount: 6,
+          branches: [
+            { branchId: branch.branchId, branchIndex: 0, state: "cancelled", sequence: 4, eventCount: 5, byteLength: 4, startedAt, cancelRequested: false, errorCode: "user_cancelled" },
+            { branchId: sibling.branchId, branchIndex: 1, state: "queued", sequence: 0, eventCount: 1, byteLength: 0, startedAt: null, cancelRequested: false },
+          ],
+        });
+        applyCandidateBranchAcknowledgment(set, branch, 3, "streaming", 3);
+        const terminalAckPreserved = branch.sequence === 4 && branch.state === "cancelled" &&
+          branch.terminal && !branch.cancelRequested && branch.errorCode === "user_cancelled" && sibling.state === "queued";
+        const passed = delayedStatusIgnored && delayedAckPreservedCancel && terminalAckPreserved &&
+          set.totalEvents === 6 && set.totalBytes === 4;
+        ctx.ui.notify(`AGENT_CANDIDATE_STATUS_RACE:${passed ? "status-ack-monotonic" : "failed"}`, passed ? "info" : "error");
+        return;
+      }
       if (action === "catalog") {
         const present = registry.getRegisteredProviderConfig(candidateProviderId) !== undefined;
         ctx.ui.notify(`AGENT_PROVIDER_STATE:${present ? "present" : "absent"}`, present ? "warning" : "info");
@@ -575,6 +677,7 @@ export default function register(pi) {
   });
 }
 '@
+  return $source.Replace('__CANDIDATE_MODULE_URI__', $CandidateModuleUri)
 }
 
 function New-HexSecret([int]$ByteLength) {
@@ -584,7 +687,8 @@ function New-HexSecret([int]$ByteLength) {
   return [Convert]::ToHexString($bytes).ToLowerInvariant()
 }
 
-function Send-Api([string]$Method, [string]$Path, [string]$Bearer, $Body) {
+function Send-Api([string]$Method, [string]$Path, [string]$Bearer, $Body, [switch]$NoDiagnostic) {
+  if ($Path -notin @('/sessions/client-heartbeat', '/sessions/heartbeat')) { Maintain-TestBrowserLease }
   $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), "$ApiBase$Path")
   if ($Bearer) { $request.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Bearer) }
   if ($null -ne $Body) {
@@ -628,7 +732,7 @@ function Send-Api([string]$Method, [string]$Path, [string]$Bearer, $Body) {
     throw
   } finally {
     $diagnostic.elapsedMilliseconds = $timer.ElapsedMilliseconds
-    $script:apiRequestDiagnostics.Add($diagnostic)
+    if (-not $NoDiagnostic) { $script:apiRequestDiagnostics.Add($diagnostic) }
     if ($response) { $response.Dispose() }
     $request.Dispose()
     $timeout.Dispose()
@@ -643,9 +747,26 @@ function Renew-TestBrowserLease {
 }
 
 function Maintain-TestBrowserLease([switch]$Force) {
-  if (-not $script:claim -or -not $script:claim.capability) { return }
-  if ($Force -or [DateTime]::UtcNow -ge $script:clientHeartbeatDueAt) {
+  if (-not $script:claimRevoked -and $script:claim -and $script:claim.capability -and
+      ($Force -or [DateTime]::UtcNow -ge $script:clientHeartbeatDueAt)) {
     Renew-TestBrowserLease
+  }
+  foreach ($pair in $script:syntheticPairs) { Maintain-SyntheticPairLease $pair }
+}
+
+function Maintain-SyntheticPairLease($Pair) {
+  if ($Pair.Revoked -or -not $Pair.Claim -or -not $Pair.Claim.capability) { return }
+  if ([DateTime]::UtcNow -ge $Pair.BridgeHeartbeatDueAt) {
+    $bridge = Send-Api 'POST' '/sessions/heartbeat' $Pair.Bridge @{
+      pairId = $Pair.PairingId; bridgeId = $Pair.BridgeId; sessionId = $Pair.SessionId; pairEpoch = $Pair.Epoch
+    } -NoDiagnostic
+    Assert-Equal $bridge.Status 204 'A synthetic Pi bridge lease heartbeat failed.'
+    $Pair.BridgeHeartbeatDueAt = [DateTime]::UtcNow.AddSeconds(25)
+  }
+  if ([DateTime]::UtcNow -ge $Pair.BrowserHeartbeatDueAt) {
+    $browser = Send-Api 'POST' '/sessions/client-heartbeat' $Pair.Claim.capability $null -NoDiagnostic
+    Assert-Equal $browser.Status 204 'A synthetic browser lease heartbeat failed.'
+    $Pair.BrowserHeartbeatDueAt = [DateTime]::UtcNow.AddSeconds(25)
   }
 }
 
@@ -745,7 +866,7 @@ function Open-Sse([string]$Capability) {
     Assert-Equal ([int]$response.StatusCode) 200 'The authenticated candidate stream did not open.'
     $reader = [System.IO.StreamReader]::new($response.Content.ReadAsStream())
     $readLifetime = [System.Threading.CancellationTokenSource]::new()
-    return @{ Request = $request; Response = $response; Reader = $reader; ReadLifetime = $readLifetime; PendingRead = $null; Closed = $false; CloseStatus = $null }
+    return @{ Request = $request; Response = $response; Reader = $reader; ReadLifetime = $readLifetime; PendingRead = $null; BufferedEvents = [System.Collections.Generic.List[object]]::new(); Closed = $false; CloseStatus = $null }
   } catch {
     if ($reader) { $reader.Dispose() }
     if ($response) { $response.Dispose() }
@@ -784,6 +905,7 @@ function Close-Sse($Stream) {
   $Stream.Request.Dispose()
   if ($Stream.ReadLifetime) { $Stream.ReadLifetime.Dispose() }
   $Stream.PendingRead = $null
+  if ($Stream.BufferedEvents) { $Stream.BufferedEvents.Clear() }
   $Stream.CloseStatus = @{ readCompletedAfterCancel = $completedAfterCancel; readCompletedAfterDispose = $completedAfterDispose }
   $Stream.Closed = $true
 }
@@ -829,33 +951,68 @@ function Read-SseCandidate($Stream, [int]$TimeoutMilliseconds = 120000) {
   throw 'Pi candidate stream exceeded its absolute event deadline.'
 }
 
-function Read-Generation([hashtable]$Stream, [int]$Generation, [string]$CandidateId = '') {
+function Assert-GenerationIdentity($Event, [int]$Generation, [string]$SetId = '') {
+  Assert-Equal $Event.setGeneration $Generation 'Candidate set generation changed unexpectedly.'
+  if ($SetId) { Assert-Equal $Event.setId $SetId 'Candidate set identity changed unexpectedly.' }
+  Assert-Equal $Event.pairingId $script:claim.pairingId 'Candidate pairing identity changed.'
+  Assert-Equal $Event.bridgeId $script:claim.bridgeId 'Candidate bridge identity changed.'
+  Assert-Equal $Event.sessionId $script:claim.sessionId 'Candidate session identity changed.'
+  Assert-Equal $Event.pairEpoch $script:claim.pairEpoch 'Candidate pair epoch changed.'
+  Assert-Equal $Event.snapshotSequence $script:expectedSnapshot.sequence 'Candidate snapshot sequence changed.'
+  Assert-Equal $Event.baseEntryId $script:expectedSnapshot.entries[-1].id 'Candidate base entry changed.'
+  Assert-Equal $Event.modelId $ModelId 'Candidate model ID changed.'
+  Assert-True ($Event.branchCount -in @(1, 2)) 'Candidate set branch count is invalid.'
+  Assert-True ($Event.branchIndex -ge 0 -and $Event.branchIndex -lt $Event.branchCount) 'Candidate branch index is invalid.'
+  Assert-True ($Event.requestedTokensTotal -le 256) 'Candidate set requested token limit exceeded 256.'
+}
+
+function Read-Generation([hashtable]$Stream, [int]$Generation, [string]$BranchId = '', [int]$BranchIndex = -1, [int]$TimeoutMilliseconds = 120000, [string]$SetId = '') {
   while ($true) {
-    $event = Read-SseCandidate $Stream
-    if ($event.generation -lt $Generation) { continue }
-    Assert-Equal $event.generation $Generation 'Candidate generation changed unexpectedly.'
-    if ($CandidateId) { Assert-Equal $event.candidateId $CandidateId 'Candidate ID changed within a generation.' }
-    Assert-Equal $event.pairingId $script:claim.pairingId 'Candidate pairing identity changed.'
-    Assert-Equal $event.bridgeId $script:claim.bridgeId 'Candidate bridge identity changed.'
-    Assert-Equal $event.sessionId $script:claim.sessionId 'Candidate session identity changed.'
-    Assert-Equal $event.pairEpoch $script:claim.pairEpoch 'Candidate pair epoch changed.'
-    Assert-Equal $event.snapshotSequence $script:expectedSnapshot.sequence 'Candidate snapshot sequence changed.'
-    Assert-Equal $event.baseEntryId $script:expectedSnapshot.entries[-1].id 'Candidate base entry changed.'
-    Assert-Equal $event.modelId $ModelId 'Candidate model ID changed.'
+    $event = $null
+    for ($index = 0; $index -lt $Stream.BufferedEvents.Count; $index++) {
+      $buffered = $Stream.BufferedEvents[$index]
+      if ($buffered.setGeneration -lt $Generation) {
+        $Stream.BufferedEvents.RemoveAt($index)
+        $index--
+        continue
+      }
+      Assert-GenerationIdentity $buffered $Generation $SetId
+      if (($BranchId -and $buffered.branchId -ne $BranchId) -or
+          ($BranchIndex -ge 0 -and $buffered.branchIndex -ne $BranchIndex)) { continue }
+      $event = $buffered
+      $Stream.BufferedEvents.RemoveAt($index)
+      break
+    }
+    if ($null -eq $event) {
+      $candidate = Read-SseCandidate $Stream $TimeoutMilliseconds
+      if ($candidate.setGeneration -lt $Generation) { continue }
+      Assert-GenerationIdentity $candidate $Generation $SetId
+      if (($BranchId -and $candidate.branchId -ne $BranchId) -or
+          ($BranchIndex -ge 0 -and $candidate.branchIndex -ne $BranchIndex)) {
+        if ($SetId) {
+          if ($Stream.BufferedEvents.Count -ge 2048) { throw 'The candidate SSE branch buffer exceeded the set event limit.' }
+          $Stream.BufferedEvents.Add($candidate)
+        }
+        continue
+      }
+      $event = $candidate
+    }
     return $event
   }
 }
 
-function Invoke-PiCandidateCompletionBarrier([string]$CandidateId, [int]$Generation, [string]$ExpectedState) {
+function Invoke-PiCandidateCompletionBarrier([string]$SetId, [int]$Generation, [string]$BranchId, [int]$BranchIndex, [string]$ExpectedState, [switch]$ReturnEvent) {
   $barrier = Invoke-RpcResponse @{ type = 'prompt'; message = '/baobab cancel' }
-  Assert-True $barrier.success 'Pi did not finish candidate cleanup after its terminal event.'
+  Assert-True $barrier.success 'Pi did not finish candidate-set cleanup after its terminal event.'
   $stream = Open-Sse $script:claim.capability
   try {
-    $replay = Read-Generation $stream $Generation $CandidateId
-    Assert-Equal $replay.state $ExpectedState 'The cleanup barrier changed the server terminal state.'
-    Assert-True $replay.replay 'The post-cleanup browser stream did not restore the current terminal candidate.'
+    $replay = Read-Generation $stream $Generation $BranchId $BranchIndex -SetId $SetId
+    Assert-Equal $replay.setId $SetId 'Replay restored a different candidate set.'
+    Assert-Equal $replay.state $ExpectedState 'The cleanup barrier changed the branch terminal state.'
+    Assert-True $replay.replay 'The post-cleanup browser stream did not restore the current terminal branch.'
   } finally { Close-Sse $stream }
   Invoke-PiProviderProbe 'catalog' '' 'absent'
+  if ($ReturnEvent) { return $replay }
 }
 
 function Invoke-CandidateToTerminal([string]$Capability, [string]$Endpoint, [int]$ExpectedGeneration, [string]$ExpectedState) {
@@ -864,15 +1021,18 @@ function Invoke-CandidateToTerminal([string]$Capability, [string]$Endpoint, [int
     if (-not $script:candidateWindowStart) { $script:candidateWindowStart = [DateTime]::UtcNow }
     Invoke-PiPrompt "/baobab candidate $Endpoint $ModelId $OutputTokens"
     $text = [System.Text.StringBuilder]::new()
-    $candidateId = ''
+    $setId = ''
+    $branchId = ''
     $sawPending = $false
     $sawStreaming = $false
     $lastSequence = -1
     while ($true) {
-      $event = Read-Generation $stream $ExpectedGeneration $candidateId
-      if (-not $candidateId) { $candidateId = $event.candidateId }
-      Assert-Equal $event.sequence ($lastSequence + 1) 'Candidate event sequence was not monotonic.'
-      $lastSequence = $event.sequence
+      $event = Read-Generation $stream $ExpectedGeneration $branchId 0
+      if (-not $setId) { $setId = $event.setId }
+      if (-not $branchId) { $branchId = $event.branchId }
+      Assert-Equal $event.setId $setId 'Candidate set ID changed within a branch.'
+      Assert-Equal $event.branchSequence ($lastSequence + 1) 'Candidate branch event sequence was not monotonic.'
+      $lastSequence = $event.branchSequence
       if ($event.state -eq 'pending') { $sawPending = $true }
       if ($event.state -eq 'streaming') { $sawStreaming = $true; if ($event.delta) { [void]$text.Append([string]$event.delta) } }
       if ($event.state -in @('completed', 'cancelled', 'error')) {
@@ -881,17 +1041,17 @@ function Invoke-CandidateToTerminal([string]$Capability, [string]$Endpoint, [int
           Assert-True $sawStreaming 'The candidate returned no stream deltas.'
           Assert-True ($text.Length -gt 0) 'The candidate returned no text.'
         }
-        Assert-Equal $event.state $ExpectedState 'The candidate reached an unexpected terminal state.'
+        Assert-Equal $event.state $ExpectedState 'The candidate branch reached an unexpected terminal state.'
         if ($ExpectedState -in @('completed', 'error')) {
-          Invoke-PiCandidateCompletionBarrier $candidateId $ExpectedGeneration $ExpectedState
+          Invoke-PiCandidateCompletionBarrier $setId $ExpectedGeneration $branchId 0 $ExpectedState
         }
-        return @{ Event = $event; CandidateId = $candidateId; TextBytes = [System.Text.Encoding]::UTF8.GetByteCount($text.ToString()); SawStreaming = $sawStreaming }
+        return @{ Event = $event; SetId = $setId; BranchId = $branchId; TextBytes = [System.Text.Encoding]::UTF8.GetByteCount($text.ToString()); SawStreaming = $sawStreaming }
       }
     }
   } finally { Close-Sse $stream }
 }
 
-function Start-LoopbackStreamingFixture {
+function Start-LoopbackStreamingFixture([string]$Mode = 'stream') {
   $ports = @()
   for ($index = 0; $index -lt 2; $index++) {
     $probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -900,7 +1060,7 @@ function Start-LoopbackStreamingFixture {
     $probe.Stop()
   }
   if ($ports[0] -eq $ports[1]) { throw 'Could not reserve distinct loopback ports for the synthetic streaming fixture.' }
-  $server = [AgentBaobabLoopbackFixture]::new($ports[0], $ports[1], 'stream', $ModelId, $OutputTokens)
+  $server = [AgentBaobabLoopbackFixture]::new($ports[0], $ports[1], $Mode, $ModelId, $OutputTokens)
   $script:fixtureServer = $server
   $server.Start()
   return @{ Server = $server; Endpoint = "http://127.0.0.1:$($ports[0])" }
@@ -926,55 +1086,293 @@ function Assert-LoopbackStreamAborted($Server) {
   Add-RunnerEvent 'synthetic_provider_fixture' -State 'cancelled' -Outcome 'one_request_aborted_without_natural_completion'
 }
 
-function Read-FirstCandidateDelta([hashtable]$Stream, [int]$Generation) {
-  $candidateId = ''
+function Assert-LoopbackBranchCancelThenSiblingCompletes($Server) {
+  $stopAt = [DateTime]::UtcNow.AddSeconds(20)
+  while (($Server.AbortedStreamCount -eq 0 -or $Server.CompletedStreamCount -eq 0) -and [DateTime]::UtcNow -lt $stopAt) {
+    Maintain-TestBrowserLease
+    Start-Sleep -Milliseconds 100
+  }
+  Assert-Equal $Server.StreamingRequestCount 2 'A branch cancel did not allow exactly one sibling request.'
+  Assert-Equal $Server.AbortedStreamCount 1 'The cancelled branch transport was not aborted.'
+  Assert-Equal $Server.CompletedStreamCount 1 'The sibling branch did not complete normally.'
+  Assert-Equal $Server.RejectedStreamCount 0 'The sibling fixture request was rejected.'
+  Assert-Equal $Server.StreamFailureCount 0 'The synthetic provider fixture encountered an unexpected server-side failure.'
+  Add-RunnerEvent 'synthetic_provider_fixture' -State 'branch_cancelled_sibling_completed' -Outcome 'one_abort_one_completion'
+}
+
+function Assert-LoopbackBranchFailureThenSiblingCompletes($Server) {
+  $stopAt = [DateTime]::UtcNow.AddSeconds(20)
+  while ($Server.CompletedStreamCount -eq 0 -and [DateTime]::UtcNow -lt $stopAt) {
+    Maintain-TestBrowserLease
+    Start-Sleep -Milliseconds 100
+  }
+  Assert-Equal $Server.StreamingRequestCount 2 'A branch failure did not allow exactly one sibling request.'
+  Assert-Equal $Server.RejectedStreamCount 1 'The synthetic fixture did not reject Branch 1 exactly once.'
+  Assert-Equal $Server.AbortedStreamCount 0 'The failed branch was counted as a transport cancellation.'
+  Assert-Equal $Server.CompletedStreamCount 1 'The sibling branch did not complete normally after failure.'
+  Assert-Equal $Server.StreamFailureCount 0 'The synthetic provider fixture encountered an unexpected server-side failure.'
+  Add-RunnerEvent 'synthetic_provider_fixture' -State 'branch_failed_sibling_completed' -Outcome 'one_rejection_one_completion'
+}
+
+function Assert-LoopbackTimeouts($Server) {
+  $stopAt = [DateTime]::UtcNow.AddSeconds(10)
+  while ($Server.AbortedStreamCount -lt 2 -and [DateTime]::UtcNow -lt $stopAt) {
+    Maintain-TestBrowserLease
+    Start-Sleep -Milliseconds 100
+  }
+  Assert-Equal $Server.StreamingRequestCount 2 'The timeout scenario did not start both sequential requests.'
+  Assert-Equal $Server.AbortedStreamCount 2 'A timed-out provider request was not aborted.'
+  Assert-Equal $Server.CompletedStreamCount 0 'A timeout fixture stream completed naturally.'
+  Assert-Equal $Server.StreamFailureCount 0 'The timeout fixture reported an unexpected server failure.'
+  Add-RunnerEvent 'synthetic_provider_fixture' -State 'branch_and_set_timeout' -Outcome 'two_aborts_no_completion'
+}
+
+function Read-FirstCandidateDelta([hashtable]$Stream, [int]$Generation, [string]$BranchId = '', [int]$BranchIndex = 0, [string]$SetId = '') {
   while ($true) {
-    $event = Read-Generation $Stream $Generation $candidateId
-    if (-not $candidateId) { $candidateId = $event.candidateId }
+    $event = Read-Generation $Stream $Generation $BranchId $BranchIndex -SetId $SetId
     if ($event.state -eq 'streaming') { return $event }
     if ($event.state -in @('completed', 'cancelled', 'error')) {
-      throw 'The synthetic cancellation candidate terminated before its first delta.'
+      throw 'The synthetic candidate branch terminated before its first delta.'
     }
   }
 }
 
-function Test-SyntheticCandidateCancellation([int]$Generation, [switch]$BrowserCancel, [switch]$RejectSecondCommand) {
-  $script:phase = if ($BrowserCancel) { 'browser-cancellation-fixture' } else { 'pi-cancellation-fixture' }
+function Test-SyntheticCandidateCancellation([int]$Generation, [switch]$RejectSecondCommand) {
+  $script:phase = 'synthetic-branch-cancel-sibling-completion'
   $fixture = Start-LoopbackStreamingFixture
   $stream = $null
   try {
     if (-not $script:candidateWindowStart) { $script:candidateWindowStart = [DateTime]::UtcNow }
     $stream = Open-Sse $script:claim.capability
-    Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens"
-    $firstDelta = Read-FirstCandidateDelta $stream $Generation
-    if ($BrowserCancel) {
-      $response = Send-BrowserCancel $script:claim.capability $script:claim.pairingId $firstDelta.candidateId $Generation $script:claim.pairEpoch
-      Assert-Equal $response.Status 204 'The browser could not cancel the active synthetic candidate.'
-    } else {
-      if ($RejectSecondCommand) {
-        $eventStart = $script:runnerEvents.Count
-        Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens"
-        $metadata = @($script:runnerEvents.ToArray() | Select-Object -Skip $eventStart)
-        $activeWarnings = @($metadata | Where-Object { $_.kind -eq 'pi_extension_ui' -and $_.warningCode -eq 'candidate_already_active' })
-        Assert-Equal $activeWarnings.Count 1 'Pi did not identify the rejected second candidate command.'
-        Assert-Equal $fixture.Server.StreamingRequestCount 1 'The rejected second command opened another provider request.'
-        $stillActive = Read-Generation $stream $Generation $firstDelta.candidateId
-        Assert-Equal $stillActive.state 'streaming' 'The rejected command replaced or ended the active candidate.'
+    Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens --branches 2"
+    $first = Read-Generation $stream $Generation '' 0
+    $setId = $first.setId
+    $firstBranchId = $first.branchId
+    Assert-Equal $first.state 'pending' 'Branch 1 did not start pending.'
+    $second = Read-Generation $stream $Generation '' 1 -SetId $setId
+    $secondBranchId = $second.branchId
+    Assert-Equal $second.setId $setId 'Sibling branches did not use the same set.'
+    Assert-Equal $second.state 'queued' 'Branch 2 did not remain queued while Branch 1 was active.'
+    Assert-Equal $second.snapshotSequence $first.snapshotSequence 'Sibling branches did not use the same snapshot sequence.'
+    Assert-Equal $second.baseEntryId $first.baseEntryId 'Sibling branches did not use the same base entry.'
+    $firstDelta = Read-FirstCandidateDelta $stream $Generation $firstBranchId 0 $setId
+    Assert-Equal $firstDelta.state 'streaming' 'Branch 1 did not start streaming before cancellation.'
+    if ($RejectSecondCommand) {
+      $eventStart = $script:runnerEvents.Count
+      Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens"
+      $metadata = @($script:runnerEvents.ToArray() | Select-Object -Skip $eventStart)
+      $activeWarnings = @($metadata | Where-Object { $_.kind -eq 'pi_extension_ui' -and $_.warningCode -eq 'candidate_set_already_active' })
+      Assert-Equal $activeWarnings.Count 1 'Pi did not identify the rejected second candidate command.'
+      Assert-Equal $fixture.Server.StreamingRequestCount 1 'The rejected second command opened another provider request.'
+      $stillActive = Read-Generation $stream $Generation $firstBranchId 0 -SetId $setId
+      Assert-Equal $stillActive.state 'streaming' 'The rejected command replaced or ended the active branch.'
+      Assert-Equal $stillActive.setId $setId 'The rejected command changed the active set identity.'
+    }
+    $response = Send-BrowserCancel $script:claim.capability $script:claim.pairingId $setId $Generation $script:claim.pairEpoch $firstBranchId
+    Assert-Equal $response.Status 204 'The browser capability could not cancel the active synthetic branch.'
+    $firstTerminal = Read-Generation $stream $Generation $firstBranchId 0 -SetId $setId
+    while ($firstTerminal.state -notin @('cancelled', 'error', 'completed')) {
+      $firstTerminal = Read-Generation $stream $Generation $firstBranchId 0 -SetId $setId
+    }
+    Assert-Equal $firstTerminal.state 'cancelled' 'Branch 1 did not reach the cancelled state.'
+    $secondText = [System.Text.StringBuilder]::new()
+    $lastSecondSequence = $second.branchSequence
+    $secondTerminal = Read-Generation $stream $Generation $secondBranchId 1 -SetId $setId
+    while ($secondTerminal.state -notin @('completed', 'cancelled', 'error')) {
+      Assert-Equal $secondTerminal.branchSequence ($lastSecondSequence + 1) 'Branch 2 event sequence was not contiguous.'
+      $lastSecondSequence = $secondTerminal.branchSequence
+      if ($secondTerminal.state -eq 'streaming' -and $secondTerminal.delta) { [void]$secondText.Append([string]$secondTerminal.delta) }
+      $secondTerminal = Read-Generation $stream $Generation $secondBranchId 1 -SetId $setId
+    }
+    Assert-Equal $secondTerminal.branchSequence ($lastSecondSequence + 1) 'Branch 2 terminal sequence was not contiguous.'
+    Assert-Equal $secondTerminal.state 'completed' 'Branch 2 did not complete after Branch 1 cancellation.'
+    Assert-True ($secondText.Length -gt 0) 'Branch 2 emitted no candidate text deltas.'
+    Invoke-PiCandidateCompletionBarrier $setId $Generation $secondBranchId 1 'completed'
+    Assert-LoopbackBranchCancelThenSiblingCompletes $fixture.Server
+  } finally {
+    if ($stream) { Close-Sse $stream }
+    Stop-LoopbackStreamingFixture $fixture
+  }
+}
+
+function Test-SyntheticCandidateFailureSibling([int]$Generation) {
+  $script:phase = 'synthetic-branch-failure-sibling-completion'
+  $fixture = Start-LoopbackStreamingFixture 'branch-failure'
+  $stream = $null
+  try {
+    $stream = Open-Sse $script:claim.capability
+    Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens --branches 2"
+    $first = Read-Generation $stream $Generation '' 0
+    $setId = $first.setId
+    $firstBranchId = $first.branchId
+    Assert-Equal $first.state 'pending' 'Branch 1 did not start pending.'
+    $secondQueued = Read-Generation $stream $Generation '' 1 -SetId $setId
+    $secondBranchId = $secondQueued.branchId
+    Assert-Equal $secondQueued.state 'queued' 'Branch 2 did not queue behind Branch 1.'
+    Assert-Equal $secondQueued.setId $setId 'Sibling branches did not use one candidate set.'
+    Assert-Equal $secondQueued.baseEntryId $first.baseEntryId 'Sibling branches did not use one captured base entry.'
+    Assert-Equal $secondQueued.snapshotSequence $first.snapshotSequence 'Sibling branches did not use one snapshot sequence.'
+
+    $firstTerminal = Read-Generation $stream $Generation $firstBranchId 0 -SetId $setId
+    while ($firstTerminal.state -notin @('error', 'cancelled', 'completed')) {
+      $firstTerminal = Read-Generation $stream $Generation $firstBranchId 0 -SetId $setId
+    }
+    Assert-Equal $firstTerminal.state 'error' 'The synthetic first provider request did not fail.'
+    Assert-Equal $firstTerminal.errorCode 'provider_error' 'The failed branch returned an unexpected error code.'
+
+    $text = [System.Text.StringBuilder]::new()
+    $secondTerminal = Read-Generation $stream $Generation $secondBranchId 1 -SetId $setId
+    Assert-Equal $secondTerminal.state 'pending' 'Branch 2 did not start after Branch 1 failed.'
+    $sawStreaming = $false
+    while ($secondTerminal.state -notin @('completed', 'cancelled', 'error')) {
+      if ($secondTerminal.state -eq 'streaming' -and $secondTerminal.delta) {
+        $sawStreaming = $true
+        [void]$text.Append([string]$secondTerminal.delta)
       }
-      $response = Invoke-RpcResponse @{ type = 'prompt'; message = '/baobab cancel' }
-      Assert-True $response.success 'The Pi cancel command did not wait for synthetic provider cleanup.'
+      $secondTerminal = Read-Generation $stream $Generation $secondBranchId 1 -SetId $setId
     }
-    $terminal = Read-Generation $stream $Generation $firstDelta.candidateId
-    while ($terminal.state -notin @('cancelled', 'error', 'completed')) {
-      $terminal = Read-Generation $stream $Generation $firstDelta.candidateId
+    if ($secondTerminal.state -eq 'streaming' -and $secondTerminal.delta) {
+      $sawStreaming = $true
+      [void]$text.Append([string]$secondTerminal.delta)
     }
-    Assert-Equal $terminal.state 'cancelled' 'The synthetic provider stream did not reach the cancelled state.'
-    if ($BrowserCancel) {
-      $response = Invoke-RpcResponse @{ type = 'prompt'; message = '/baobab cancel' }
-      Assert-True $response.success 'The Pi cleanup barrier did not finish after browser cancellation.'
+    Assert-Equal $secondTerminal.state 'completed' 'Branch 2 did not complete after Branch 1 failed.'
+    Assert-True $sawStreaming 'Branch 2 did not stream after Branch 1 failed.'
+    Assert-True ($text.Length -gt 0) 'The sibling branch returned no streamed output.'
+    Invoke-PiCandidateCompletionBarrier $setId $Generation $secondBranchId 1 'completed'
+    Assert-LoopbackBranchFailureThenSiblingCompletes $fixture.Server
+  } finally {
+    if ($stream) { Close-Sse $stream }
+    Stop-LoopbackStreamingFixture $fixture
+  }
+}
+
+function Test-SyntheticCandidateSetStop([int]$Generation) {
+  $script:phase = 'synthetic-whole-set-stop'
+  $fixture = Start-LoopbackStreamingFixture
+  $stream = $null
+  try {
+    $stream = Open-Sse $script:claim.capability
+    Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens --branches 2"
+    $first = Read-Generation $stream $Generation '' 0
+    $setId = $first.setId
+    $firstBranchId = $first.branchId
+    Assert-Equal $first.state 'pending' 'Branch 1 did not start pending.'
+    $secondQueued = Read-Generation $stream $Generation '' 1 -SetId $setId
+    $secondBranchId = $secondQueued.branchId
+    Assert-Equal $secondQueued.state 'queued' 'Branch 2 did not queue before the whole-set stop.'
+    $null = Read-FirstCandidateDelta $stream $Generation $firstBranchId 0 $setId
+    $stop = Invoke-RpcResponse @{ type = 'prompt'; message = '/baobab cancel' }
+    Assert-True $stop.success 'Pi /baobab cancel did not stop the candidate set.'
+    $firstTerminal = Read-Generation $stream $Generation $firstBranchId 0 -SetId $setId
+    while ($firstTerminal.state -notin @('cancelled', 'error', 'completed')) {
+      $firstTerminal = Read-Generation $stream $Generation $firstBranchId 0 -SetId $setId
     }
+    Assert-Equal $firstTerminal.state 'cancelled' 'Whole-set stop did not cancel the active branch.'
+    $secondTerminal = Read-Generation $stream $Generation $secondBranchId 1 -SetId $setId
+    while ($secondTerminal.state -notin @('cancelled', 'error', 'completed')) {
+      $secondTerminal = Read-Generation $stream $Generation $secondBranchId 1 -SetId $setId
+    }
+    Assert-Equal $secondTerminal.state 'cancelled' 'Whole-set stop did not cancel the queued branch.'
+    Assert-True ($fixture.Server.StreamingRequestCount -eq 1) 'The queued branch started after whole-set stop.'
     Assert-LoopbackStreamAborted $fixture.Server
     Invoke-PiProviderProbe 'catalog' '' 'absent'
+  } finally {
+    if ($stream) { Close-Sse $stream }
+    Stop-LoopbackStreamingFixture $fixture
+  }
+}
+
+function Test-SyntheticCandidateTimeouts([int]$Generation) {
+  $script:phase = 'synthetic-branch-and-set-timeouts'
+  $retentionPair = New-SyntheticApiPair
+  $retentionSetId = [guid]::NewGuid().ToString()
+  $retentionBranchId = [guid]::NewGuid().ToString()
+  Assert-Equal (Send-CandidateSetStart $retentionPair $retentionSetId 1 @($retentionBranchId)).Status 204 'The terminal retention fixture did not start.'
+  Assert-Equal (Send-CandidateEvent $retentionPair $retentionSetId 1 $retentionBranchId 0 1 'streaming' 1 1 'retained until expiry').Status 204 'The terminal retention fixture did not stream.'
+  Assert-Equal (Send-CandidateEvent $retentionPair $retentionSetId 1 $retentionBranchId 0 2 'completed' 1 1).Status 204 'The terminal retention fixture did not complete.'
+  $retentionStartStatus = Get-CandidateSetStatus $retentionPair $retentionSetId 1
+  Assert-Equal $retentionStartStatus.Value.state 'completed' 'The terminal retention fixture did not retain its terminal state.'
+  Assert-Equal $retentionStartStatus.Value.totalBytes 21 'The terminal retention fixture text size was unexpected.'
+  $fixture = Start-LoopbackStreamingFixture 'stall'
+  $stream = $null
+  try {
+    $stream = Open-Sse $script:claim.capability
+    Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens --branches 2"
+    $first = Read-Generation $stream $Generation '' 0
+    $setId = $first.setId
+    $firstBranchId = $first.branchId
+    Assert-Equal $first.state 'pending' 'Branch 1 did not start pending.'
+    $secondQueued = Read-Generation $stream $Generation '' 1 -SetId $setId
+    $secondBranchId = $secondQueued.branchId
+    Assert-Equal $secondQueued.state 'queued' 'Branch 2 did not queue behind Branch 1.'
+    $firstTerminal = Read-Generation $stream $Generation $firstBranchId 0 130000 $setId
+    while ($firstTerminal.state -notin @('error', 'cancelled', 'completed')) {
+      $firstTerminal = Read-Generation $stream $Generation $firstBranchId 0 130000 $setId
+    }
+    Assert-Equal $firstTerminal.state 'error' 'The first branch timeout did not produce an error state.'
+    Assert-Equal $firstTerminal.errorCode 'branch_timeout' 'Branch timeout did not use its distinct error code.'
+    $secondStart = Read-Generation $stream $Generation $secondBranchId 1 130000 $setId
+    Assert-Equal $secondStart.state 'pending' 'The sibling did not start after the branch timeout.'
+    $secondTerminal = Read-Generation $stream $Generation $secondBranchId 1 130000 $setId
+    while ($secondTerminal.state -notin @('error', 'cancelled', 'completed')) {
+      $secondTerminal = Read-Generation $stream $Generation $secondBranchId 1 130000 $setId
+    }
+    Assert-Equal $secondTerminal.state 'error' 'The whole set timeout did not stop the active sibling.'
+    Assert-Equal $secondTerminal.errorCode 'set_timeout' 'Set timeout did not use its distinct error code.'
+    Assert-Equal $secondTerminal.setState 'error' 'The candidate set did not reach its error terminal state.'
+    $expiredBranchOne = Read-Generation $stream $Generation $firstBranchId 0 -SetId $setId
+    $expiredBranchTwo = Read-Generation $stream $Generation $secondBranchId 1 -SetId $setId
+    Assert-Equal $expiredBranchOne.state 'error' 'The active SSE did not retain Branch 1 terminal status.'
+    Assert-Equal $expiredBranchOne.errorCode 'branch_timeout' 'Output expiry changed Branch 1 terminal status.'
+    Assert-Equal $expiredBranchTwo.state 'error' 'The active SSE did not retain Branch 2 terminal status.'
+    Assert-Equal $expiredBranchTwo.errorCode 'set_timeout' 'Output expiry changed Branch 2 terminal status.'
+    Assert-True ($expiredBranchOne.replay -and $expiredBranchTwo.replay) 'Output expiry did not replay both terminal branch records.'
+    Assert-True ($expiredBranchOne.outputExpired -and $expiredBranchTwo.outputExpired) 'The active SSE did not mark both branches expired.'
+    Assert-Equal $expiredBranchOne.text '' 'Branch 1 output remained on the active SSE after expiry.'
+    Assert-Equal $expiredBranchTwo.text '' 'Branch 2 output remained on the active SSE after expiry.'
+    $expiredReplay = Invoke-PiCandidateCompletionBarrier $setId $Generation $secondBranchId 1 'error' -ReturnEvent
+    Assert-True $expiredReplay.outputExpired 'The set deadline did not expire retained candidate text.'
+    Assert-Equal $expiredReplay.text '' 'The expired set replayed candidate output.'
+    Assert-True ($expiredReplay.replay -and $expiredReplay.setState -eq 'error') 'Reconnect did not retain terminal set status after output expiry.'
+    $retentionStatus = Get-CandidateSetStatus $retentionPair $retentionSetId 1
+    Assert-Equal $retentionStatus.Status 200 'The completed set status disappeared after output expiry.'
+    Assert-Equal $retentionStatus.Value.state 'completed' 'Output expiry changed the completed set state.'
+    Assert-True $retentionStatus.Value.outputExpired 'A completed set did not expire its output at its original deadline.'
+    Assert-Equal $retentionStatus.Value.totalBytes 0 'A completed set retained bytes after its original deadline.'
+    Assert-Equal $retentionStatus.Value.branches[0].state 'completed' 'Output expiry did not retain the completed branch state.'
+    $lateExpiredEvent = Send-CandidateEvent $retentionPair $retentionSetId 1 $retentionBranchId 0 3 'streaming' 1 1 'late expired text'
+    Assert-Equal $lateExpiredEvent.Status 410 'The server accepted a late event from an expired completed set.'
+    Assert-Equal (Send-Api 'POST' '/sessions/revoke' $retentionPair.Claim.capability $null).Status 204 'The retention pair did not revoke after its expiry check.'
+    $retentionPair.Revoked = $true
+    Assert-LoopbackTimeouts $fixture.Server
+  } finally {
+    if ($stream) { Close-Sse $stream }
+    Stop-LoopbackStreamingFixture $fixture
+  }
+}
+
+function Test-SyntheticCandidateSetDisable([int]$Generation) {
+  $script:phase = 'synthetic-disable-cancels-set'
+  $fixture = Start-LoopbackStreamingFixture
+  $stream = $null
+  try {
+    $stream = Open-Sse $script:claim.capability
+    Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens --branches 2"
+    $first = Read-Generation $stream $Generation '' 0
+    $setId = $first.setId
+    $firstBranchId = $first.branchId
+    Assert-Equal $first.state 'pending' 'Branch 1 did not start pending.'
+    $second = Read-Generation $stream $Generation '' 1 -SetId $setId
+    Assert-Equal $second.state 'queued' 'Branch 2 did not queue before disable.'
+    $null = Read-FirstCandidateDelta $stream $Generation $firstBranchId 0 $setId
+    $disabled = Invoke-RpcResponse @{ type = 'prompt'; message = '/baobab disable' }
+    Assert-True $disabled.success 'Pi did not finish disabling while a candidate set was active.'
+    $script:claimRevoked = $true
+    Assert-Equal $setId $second.setId 'Disable crossed candidate-set identities.'
+    Assert-Equal (Send-Api 'GET' '/sessions/snapshot' $script:claim.capability $null).Status 401 'Disabled Pi session sync still exposed its snapshot.'
+    Invoke-PiProviderProbe 'catalog' '' 'absent'
+    Assert-LoopbackStreamAborted $fixture.Server
+    Add-RunnerEvent 'candidate_set_disable' -State 'revoked' -Outcome 'active_aborted_queue_not_started'
   } finally {
     if ($stream) { Close-Sse $stream }
     Stop-LoopbackStreamingFixture $fixture
@@ -1006,64 +1404,320 @@ function New-SyntheticApiPair {
   }
   $sent = Send-Api 'POST' '/sessions/snapshot' $bridge $snapshot
   Assert-Equal $sent.Status 204 'The synthetic API snapshot did not publish.'
-  $pair = @{ PairingId = $pairingId; BridgeId = $bridgeId; SessionId = $sessionId; Epoch = $claim.pairEpoch; Bridge = $bridge; Claim = $claim }
+  $pair = @{
+    PairingId = $pairingId
+    BridgeId = $bridgeId
+    SessionId = $sessionId
+    Epoch = $claim.pairEpoch
+    Bridge = $bridge
+    Claim = $claim
+    Revoked = $false
+    BridgeHeartbeatDueAt = [DateTime]::UtcNow.AddSeconds(25)
+    BrowserHeartbeatDueAt = [DateTime]::UtcNow.AddSeconds(25)
+  }
   $script:syntheticPairs.Add($pair)
   return $pair
 }
 
-function Send-CandidateEvent($Pair, [string]$CandidateId, [int]$Generation, [int]$Sequence, [string]$State, [string]$Delta = '', [string]$ErrorCode = '') {
-  if ($State -eq 'pending' -and -not $script:candidateWindowStart) { $script:candidateWindowStart = [DateTime]::UtcNow }
+function Send-CandidateSetStart($Pair, [string]$SetId, [int]$Generation, [string[]]$BranchIds, [int]$TokensPerBranch = 1) {
+  Maintain-SyntheticPairLease $Pair
+  if (-not $script:candidateWindowStart) { $script:candidateWindowStart = [DateTime]::UtcNow }
   $body = @{
     protocolVersion = 1; pairingId = $Pair.PairingId; bridgeId = $Pair.BridgeId; sessionId = $Pair.SessionId
-    pairEpoch = $Pair.Epoch; candidateId = $CandidateId; generation = $Generation
-    baseEntryId = 'synthetic-base'; snapshotSequence = 1; sequence = $Sequence; state = $State
-    modelId = $ModelId
+    pairEpoch = $Pair.Epoch; setId = $SetId; setGeneration = $Generation
+    baseEntryId = 'synthetic-base'; snapshotSequence = 1
+    branchId = $BranchIds[0]; branchIndex = 0; branchCount = $BranchIds.Count; branchSequence = 0; state = 'pending'
+    modelId = $ModelId; requestedTokensPerBranch = $TokensPerBranch; requestedTokensTotal = $TokensPerBranch * $BranchIds.Count
+    branchIds = $BranchIds
   }
-  if ($Delta) { $body.delta = $Delta }
-  if ($ErrorCode) { $body.errorCode = $ErrorCode }
   return Send-Api 'POST' '/sessions/candidates/events' $Pair.Bridge $body
 }
 
-function Send-BrowserCancel($Capability, $PairingId, $CandidateId, $Generation, $Epoch) {
+function Send-CandidateEvent($Pair, [string]$SetId, [int]$Generation, [string]$BranchId, [int]$BranchIndex, [int]$Sequence, [string]$State, [int]$TokensPerBranch = 1, [int]$BranchCount = 1, [string]$Delta = '', [string]$ErrorCode = '', [switch]$StopSet, [string[]]$BranchIds, [switch]$NoDiagnostic) {
+  Maintain-SyntheticPairLease $Pair
+  if ($State -eq 'pending' -and -not $script:candidateWindowStart) { $script:candidateWindowStart = [DateTime]::UtcNow }
+  $body = @{
+    protocolVersion = 1; pairingId = $Pair.PairingId; bridgeId = $Pair.BridgeId; sessionId = $Pair.SessionId
+    pairEpoch = $Pair.Epoch; setId = $SetId; setGeneration = $Generation
+    baseEntryId = 'synthetic-base'; snapshotSequence = 1
+    branchId = $BranchId; branchIndex = $BranchIndex; branchCount = $BranchCount
+    branchSequence = $Sequence; state = $State; modelId = $ModelId
+    requestedTokensPerBranch = $TokensPerBranch; requestedTokensTotal = $TokensPerBranch * $BranchCount
+  }
+  if ($BranchIds) { $body.branchIds = $BranchIds }
+  if ($StopSet) { $body.stopSet = $true }
+  if ($Delta) { $body.delta = $Delta }
+  if ($ErrorCode) { $body.errorCode = $ErrorCode }
+  return Send-Api 'POST' '/sessions/candidates/events' $Pair.Bridge $body -NoDiagnostic:$NoDiagnostic
+}
+
+function Send-BrowserCancel($Capability, $PairingId, $SetId, $Generation, $Epoch, [string]$BranchId = '', [switch]$StopSet) {
+  $pair = @($script:syntheticPairs | Where-Object { $_.PairingId -eq $PairingId } | Select-Object -First 1)
+  if ($pair.Count -gt 0) { Maintain-SyntheticPairLease $pair[0] }
   $now = [DateTime]::UtcNow
   if (-not $script:cancelWindowStart -or ($now - $script:cancelWindowStart).TotalSeconds -ge $script:rateLimitWindowSeconds) {
     $script:cancelWindowStart = $now
     $script:cancelWindowCount = 0
   }
   $script:cancelWindowCount++
-  return Send-Api 'POST' '/sessions/candidates/cancel' $Capability @{ pairingId = $PairingId; candidateId = $CandidateId; generation = $Generation; pairEpoch = $Epoch }
+  $body = @{ pairingId = $PairingId; setId = $SetId; setGeneration = $Generation; pairEpoch = $Epoch }
+  if ($StopSet) { $body.stopSet = $true } elseif ($BranchId) { $body.branchId = $BranchId }
+  return Send-Api 'POST' '/sessions/candidates/cancel' $Capability $body
+}
+
+function Get-CandidateSetStatus($Pair, [string]$SetId, [int]$Generation) {
+  Maintain-SyntheticPairLease $Pair
+  return Send-Api 'POST' '/sessions/candidates/status' $Pair.Bridge @{
+    pairingId = $Pair.PairingId; setId = $SetId; setGeneration = $Generation; pairEpoch = $Pair.Epoch
+  }
+}
+
+function Test-CandidateSetApiBoundaries {
+  $script:phase = 'candidate-set-api-identity-queue-replay'
+  $pair = New-SyntheticApiPair
+  $setId = [guid]::NewGuid().ToString()
+  $branchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  Assert-Equal (Send-CandidateSetStart $pair $setId 1 $branchIds 2).Status 204 'The two-branch candidate set did not start.'
+  $status = Get-CandidateSetStatus $pair $setId 1
+  Assert-Equal $status.Status 200 'The bridge could not read candidate-set status.'
+  Assert-Equal $status.Value.branches.Count 2 'The API did not retain both branch records.'
+  Assert-Equal $status.Value.branches[0].state 'pending' 'Branch 1 did not start pending.'
+  Assert-Equal $status.Value.branches[1].state 'queued' 'Branch 2 did not remain queued.'
+  Assert-True ($branchIds[0] -ne $branchIds[1]) 'The candidate branches reused an ID.'
+
+  $queuedCancel = Send-BrowserCancel $pair.Claim.capability $pair.PairingId $setId 1 $pair.Epoch $branchIds[1]
+  Assert-Equal $queuedCancel.Status 204 'The browser capability could not cancel only Branch 2.'
+  $staleBranch = Send-CandidateEvent $pair $setId 1 $branchIds[1] 1 2 'streaming' 2 2 'late'
+  Assert-Equal $staleBranch.Status 409 'A delayed event restored a cancelled branch.'
+  $status = Get-CandidateSetStatus $pair $setId 1
+  Assert-Equal $status.Value.branches[0].state 'pending' 'Cancelling a queued branch changed its sibling.'
+  Assert-Equal $status.Value.branches[1].state 'cancelled' 'The queued branch did not remain cancelled.'
+
+  Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[0] 0 1 'streaming' 2 2 'one').Status 204 'The active sibling did not stream.'
+  Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[0] 0 2 'completed' 2 2).Status 204 'The active sibling did not complete.'
+  $status = Get-CandidateSetStatus $pair $setId 1
+  Assert-Equal $status.Value.state 'completed' 'The set did not retain the completed sibling state.'
+  Assert-Equal $status.Value.branches[0].state 'completed' 'The completed sibling was lost.'
+
+  $queuedRaceSetId = [guid]::NewGuid().ToString()
+  $queuedRaceBranchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  Assert-Equal (Send-CandidateSetStart $pair $queuedRaceSetId 2 $queuedRaceBranchIds 2).Status 204 'The queued-cancel race set did not start.'
+  Assert-Equal (Send-CandidateEvent $pair $queuedRaceSetId 2 $queuedRaceBranchIds[0] 0 1 'completed' 2 2).Status 204 'The active branch did not complete before queued cancellation.'
+  Assert-Equal (Send-BrowserCancel $pair.Claim.capability $pair.PairingId $queuedRaceSetId 2 $pair.Epoch $queuedRaceBranchIds[1]).Status 204 'The completed sibling did not permit queued-branch cancellation.'
+  $queuedRaceStatus = Get-CandidateSetStatus $pair $queuedRaceSetId 2
+  Assert-Equal $queuedRaceStatus.Value.state 'completed' 'Cancelling only the queued branch stopped the whole set.'
+  Assert-Equal $queuedRaceStatus.Value.branches[0].state 'completed' 'Queued cancellation changed completed sibling state.'
+  Assert-Equal $queuedRaceStatus.Value.branches[1].state 'cancelled' 'The queued branch did not remain cancelled.'
+  $lateQueuedStart = Send-CandidateEvent $pair $queuedRaceSetId 2 $queuedRaceBranchIds[1] 1 2 'pending' 2 2
+  Assert-Equal $lateQueuedStart.Status 410 'A late queued start was not rejected by the retired-set tombstone.'
+  Assert-Equal $lateQueuedStart.Value.error 'candidate_set_retired' 'The late queued start returned an unexpected rejection code.'
+
+  $stream = Open-Sse $pair.Claim.capability
+  try {
+    $replayA = Read-SseCandidate $stream
+    $replayB = Read-SseCandidate $stream
+    Assert-Equal $replayA.setId $queuedRaceSetId 'Replay returned a different set.'
+    Assert-Equal $replayB.setId $queuedRaceSetId 'Sibling replay returned a different set.'
+    Assert-True ($replayA.replay -and $replayB.replay) 'The API did not mark both branch snapshots as replay.'
+    Assert-True ($replayA.branchId -ne $replayB.branchId) 'Replay returned the same branch twice.'
+    Assert-Equal $replayA.state 'completed' 'Replay lost the completed sibling.'
+    Assert-Equal $replayB.state 'cancelled' 'Replay restored the cancelled queued branch.'
+  } finally { Close-Sse $stream }
+
+  $nextSetId = [guid]::NewGuid().ToString()
+  $nextBranchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  Assert-Equal (Send-CandidateSetStart $pair $nextSetId 3 $nextBranchIds 2).Status 204 'The next set did not start at a higher set generation.'
+  $retiredReplay = Send-CandidateEvent $pair $setId 1 $branchIds[0] 0 3 'streaming' 2 2 'retired'
+  Assert-Equal $retiredReplay.Status 410 'A retired set replay was accepted.'
+  $status = Get-CandidateSetStatus $pair $nextSetId 3
+  Assert-Equal $status.Value.branches[0].state 'pending' 'A stale set event changed the current branch.'
+  Assert-Equal $status.Value.branches[1].state 'queued' 'A stale set event erased the current sibling.'
+
+  $stop = Send-BrowserCancel $pair.Claim.capability $pair.PairingId $nextSetId 3 $pair.Epoch -StopSet
+  Assert-Equal $stop.Status 204 'Stop all did not stop the candidate set.'
+  $status = Get-CandidateSetStatus $pair $nextSetId 3
+  Assert-Equal $status.Value.state 'stopping' 'Stop all did not enter the stopping state.'
+  Assert-Equal $status.Value.branches[1].state 'cancelled' 'Stop all did not clear the queued branch.'
+  Assert-True $status.Value.branches[0].cancelRequested 'Stop all did not request active-branch cancellation.'
+  Assert-Equal (Send-CandidateEvent $pair $nextSetId 3 $nextBranchIds[0] 0 2 'cancelled' 2 2 '' 'user_cancelled' -StopSet).Status 204 'The active branch could not confirm set cancellation.'
+  $status = Get-CandidateSetStatus $pair $nextSetId 3
+  Assert-Equal $status.Value.state 'stopped' 'The candidate set did not reach stopped after provider cleanup.'
+
+  $failureSetId = [guid]::NewGuid().ToString()
+  $failureBranchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  Assert-Equal (Send-CandidateSetStart $pair $failureSetId 4 $failureBranchIds 2).Status 204 'The active-plus-queued failure set did not start.'
+  $failureStream = $null
+  try {
+    $failureStream = Open-Sse $pair.Claim.capability
+    $failureStartA = Read-SseCandidate $failureStream
+    $failureStartB = Read-SseCandidate $failureStream
+    $failureStart = @($failureStartA, $failureStartB)
+    Assert-Equal (@($failureStart | Where-Object { $_.state -eq 'pending' }).Count) 1 'The failure fixture did not begin with one active branch.'
+    Assert-Equal (@($failureStart | Where-Object { $_.state -eq 'queued' }).Count) 1 'The failure fixture did not begin with one queued branch.'
+    Assert-Equal (Send-CandidateEvent $pair $failureSetId 4 $failureBranchIds[0] 0 1 'error' 2 2 '' 'output_limit' -StopSet).Status 204 'The active-plus-queued aggregate failure was not accepted.'
+    $terminalEventA = Read-SseCandidate $failureStream
+    $terminalEventB = Read-SseCandidate $failureStream
+    $terminalEvents = @($terminalEventA, $terminalEventB)
+    $failedBranch = @($terminalEvents | Where-Object { $_.branchIndex -eq 0 })
+    $cancelledSibling = @($terminalEvents | Where-Object { $_.branchIndex -eq 1 })
+    Assert-Equal $failedBranch.Count 1 'The aggregate failure did not publish one failed active branch.'
+    Assert-Equal $failedBranch[0].state 'error' 'The aggregate failure did not terminate the active branch.'
+    Assert-Equal $cancelledSibling.Count 1 'The aggregate failure did not publish one queued sibling record.'
+    Assert-Equal $cancelledSibling[0].state 'cancelled' 'The aggregate failure did not cancel the queued sibling.'
+    $failureStatus = Get-CandidateSetStatus $pair $failureSetId 4
+    Assert-Equal $failureStatus.Value.state 'error' 'The aggregate failure set did not reach its terminal error state.'
+    Assert-True (@($failureStatus.Value.branches | Where-Object { $_.state -in @('queued', 'pending', 'streaming') }).Count -eq 0) 'The aggregate failure set retained a nonterminal branch.'
+  } finally {
+    if ($failureStream) { Close-Sse $failureStream }
+  }
+
+  Wait-CandidateStartWindow
+  $sourceSetId = [guid]::NewGuid().ToString()
+  $sourceBranchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  Assert-Equal (Send-CandidateSetStart $pair $sourceSetId 5 $sourceBranchIds 2).Status 204 'The superseded set did not start.'
+  $replacementSetId = [guid]::NewGuid().ToString()
+  $replacementBranchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  Assert-Equal (Send-CandidateSetStart $pair $replacementSetId 6 $replacementBranchIds 2).Status 204 'A higher set generation did not retire its active predecessor.'
+  $oldSetStatus = Send-Api 'POST' '/sessions/candidates/status' $pair.Bridge @{
+    pairingId = $pair.PairingId; setId = $sourceSetId; setGeneration = 5; pairEpoch = $pair.Epoch
+  }
+  Assert-Equal $oldSetStatus.Status 404 'The superseded set remained current.'
+  $oldEvent = Send-CandidateEvent $pair $sourceSetId 5 $sourceBranchIds[0] 0 2 'streaming' 2 2 'retired'
+  Assert-Equal $oldEvent.Status 410 'A delayed event from a superseded set was accepted.'
+  Assert-Equal (Send-CandidateEvent $pair $replacementSetId 6 $replacementBranchIds[0] 0 1 'streaming' 2 2 'old source text').Status 204 'The source-invalidation fixture did not retain its synthetic text.'
+  $sourceStream = $null
+  try {
+    $sourceStream = Open-Sse $pair.Claim.capability
+    $sourceReplayA = Read-SseCandidate $sourceStream
+    $sourceReplayB = Read-SseCandidate $sourceStream
+    Assert-Equal $sourceReplayA.setId $replacementSetId 'The source fixture replayed a different set.'
+    Assert-Equal $sourceReplayA.text 'old source text' 'The source fixture did not retain text before invalidation.'
+    Assert-True ($sourceReplayA.replay -and $sourceReplayB.replay) 'The source fixture did not provide complete replay records.'
+    $changedSnapshot = @{
+      protocolVersion = 1; pairingId = $pair.PairingId; bridgeId = $pair.BridgeId; sessionId = $pair.SessionId
+      pairEpoch = $pair.Epoch; sequence = 2; state = 'idle'; entryCount = 1
+      entries = @(@{ id = 'synthetic-new-base'; parentId = $null; role = 'user'; text = 'Changed synthetic source.' })
+    }
+    Assert-Equal (Send-Api 'POST' '/sessions/snapshot' $pair.Bridge $changedSnapshot).Status 204 'The synthetic source change was not accepted.'
+    $expiredEvents = @()
+    for ($index = 0; $index -lt 4; $index++) { $expiredEvents += Read-SseCandidate $sourceStream }
+    $outputExpiredEvents = @($expiredEvents | Where-Object outputExpired)
+    Assert-Equal $outputExpiredEvents.Count 2 'Source invalidation did not publish both cleared branch records.'
+    Assert-Equal (@($outputExpiredEvents | Where-Object replay).Count) 2 'Source invalidation did not mark both cleared branch records as replay.'
+    Assert-True (@($outputExpiredEvents | Where-Object { $_.text -ne '' }).Count -eq 0) 'Source invalidation replayed candidate text.'
+    $retiredSetStatus = Send-Api 'POST' '/sessions/candidates/status' $pair.Bridge @{
+      pairingId = $pair.PairingId; setId = $replacementSetId; setGeneration = 6; pairEpoch = $pair.Epoch
+    }
+    Assert-Equal $retiredSetStatus.Status 404 'The source-invalidated set remained current on the server.'
+    $lateSourceEvent = Send-CandidateEvent $pair $replacementSetId 6 $replacementBranchIds[0] 0 3 'streaming' 2 2 'late source'
+    Assert-Equal $lateSourceEvent.Status 410 'The server accepted a delayed event from the source-invalidated set.'
+  } finally {
+    if ($sourceStream) { Close-Sse $sourceStream }
+  }
+  Assert-Equal (Send-Api 'POST' '/sessions/revoke' $pair.Claim.capability $null).Status 204 'The synthetic set pair did not revoke.'
+  $pair.Revoked = $true
+  Assert-Equal (Send-Api 'GET' '/sessions/snapshot' $pair.Claim.capability $null).Status 401 'The revoked synthetic pair still exposed its snapshot.'
+}
+
+function Test-CandidateSetBudgets {
+  $script:phase = 'candidate-set-byte-budget'
+  $pair = New-SyntheticApiPair
+  $setId = [guid]::NewGuid().ToString()
+  $branchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  Assert-Equal (Send-CandidateSetStart $pair $setId 1 $branchIds 128).Status 204 'The bounded token-request set did not start.'
+  $payload = 'x' * 8192
+  for ($index = 1; $index -le 8; $index++) {
+    Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[0] 0 $index 'streaming' 128 2 $payload).Status 204 'Branch 1 exceeded its in-limit chunk boundary.'
+  }
+  Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[0] 0 9 'completed' 128 2).Status 204 'Branch 1 did not reach its terminal state.'
+  Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[1] 1 1 'pending' 128 2).Status 204 'Branch 2 did not start sequentially.'
+  $multibytePayload = 'é' * 4096
+  for ($index = 2; $index -le 9; $index++) {
+    Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[1] 1 $index 'streaming' 128 2 $multibytePayload).Status 204 'Branch 2 exceeded its in-limit UTF-8 chunk boundary.'
+  }
+  $status = Get-CandidateSetStatus $pair $setId 1
+  Assert-Equal $status.Value.totalBytes 131072 'The API did not enforce the 128 KiB aggregate retained-text bound.'
+  Assert-True ($status.Value.eventCount -le 2048) 'The candidate set exceeded the aggregate event bound.'
+  $overBranch = Send-CandidateEvent $pair $setId 1 $branchIds[1] 1 10 'streaming' 128 2 'x'
+  Assert-Equal $overBranch.Status 413 'An over-limit branch delta was accepted.'
+  $status = Get-CandidateSetStatus $pair $setId 1
+  Assert-Equal $status.Value.totalBytes 131072 'Rejected text was added to retained set output.'
+  Assert-True ($status.Value.eventCount -le 2048) 'The candidate set exceeded its event bound after rejection.'
+  $invalidSetId = [guid]::NewGuid().ToString()
+  $invalidBranchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  $invalid = Send-Api 'POST' '/sessions/candidates/events' $pair.Bridge @{
+    protocolVersion = 1; pairingId = $pair.PairingId; bridgeId = $pair.BridgeId; sessionId = $pair.SessionId
+    pairEpoch = $pair.Epoch; setId = $invalidSetId; setGeneration = 2
+    baseEntryId = 'synthetic-base'; snapshotSequence = 1
+    branchId = $invalidBranchIds[0]; branchIndex = 0; branchCount = 2; branchSequence = 0; state = 'pending'
+    modelId = $ModelId; requestedTokensPerBranch = 128; requestedTokensTotal = 257; branchIds = $invalidBranchIds
+  }
+  Assert-Equal $invalid.Status 400 'The server accepted more than 256 total requested output tokens.'
+  Add-RunnerEvent 'candidate_set_budget' -State 'bounded' -Outcome 'requested_tokens_256_total_bytes_128KiB_events_at_most_2048'
+}
+
+function Test-CandidateSetEventBudget {
+  $script:phase = 'candidate-set-event-budget'
+  $pair = New-SyntheticApiPair
+  $setId = [guid]::NewGuid().ToString()
+  $branchIds = @([guid]::NewGuid().ToString(), [guid]::NewGuid().ToString())
+  Assert-Equal (Send-CandidateSetStart $pair $setId 1 $branchIds 1).Status 204 'The event-budget set did not start.'
+  for ($sequence = 1; $sequence -le 1021; $sequence++) {
+    Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[0] 0 $sequence 'streaming' 1 2 'x' -NoDiagnostic).Status 204 'Branch 1 hit its event bound before the reserved terminal slots.'
+  }
+  Assert-Equal (Send-BrowserCancel $pair.Claim.capability $pair.PairingId $setId 1 $pair.Epoch $branchIds[0]).Status 204 'Branch 1 could not enter bounded cancellation.'
+  Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[0] 0 1023 'cancelled' 1 2 '' 'user_cancelled').Status 204 'Branch 1 could not emit its reserved terminal event.'
+  Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[1] 1 1 'pending' 1 2).Status 204 'Branch 2 did not start after branch-only cancellation.'
+  for ($sequence = 2; $sequence -le 1021; $sequence++) {
+    Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[1] 1 $sequence 'streaming' 1 2 'x' -NoDiagnostic).Status 204 'Branch 2 hit its event bound before the reserved terminal slots.'
+  }
+  Assert-Equal (Send-BrowserCancel $pair.Claim.capability $pair.PairingId $setId 1 $pair.Epoch $branchIds[1]).Status 204 'Branch 2 could not enter bounded cancellation.'
+  Assert-Equal (Send-CandidateEvent $pair $setId 1 $branchIds[1] 1 1023 'cancelled' 1 2 '' 'user_cancelled').Status 204 'Branch 2 could not emit its reserved terminal event.'
+  $status = Get-CandidateSetStatus $pair $setId 1
+  Assert-Equal $status.Value.eventCount 2048 'The set did not stop at the aggregate 2,048-event bound.'
+  Assert-True ($status.Value.branches[0].eventCount -le 1024 -and $status.Value.branches[1].eventCount -le 1024) 'A branch exceeded its 1,024-event bound.'
+  Assert-Equal $status.Value.state 'completed' 'Both bounded branch terminals were not retained.'
+  $late = Send-CandidateEvent $pair $setId 1 $branchIds[1] 1 1024 'streaming' 1 2 'late'
+  Assert-Equal $late.Status 400 'The server accepted an event after the branch event sequence limit.'
+  $status = Get-CandidateSetStatus $pair $setId 1
+  Assert-Equal $status.Value.eventCount 2048 'A rejected late event changed the aggregate event count.'
 }
 
 function Test-GenerationRaceAndRateLimit {
   Wait-CancellationWindow
   $pair = New-SyntheticApiPair
   for ($attempt = 1; $attempt -le 12; $attempt++) {
-    $filled = Send-BrowserCancel $pair.Claim.capability $pair.PairingId "tombstone-limit-$attempt" 4 $pair.Epoch
+    $filled = Send-BrowserCancel $pair.Claim.capability $pair.PairingId ([guid]::NewGuid().ToString()) 4 $pair.Epoch -StopSet
     Assert-Equal $filled.Status 204 'The synthetic cancellation limiter prefill failed.'
   }
-  $failedId = [guid]::NewGuid().ToString()
-  Assert-Equal (Send-CandidateEvent $pair $failedId 4 1 'error' '' 'endpoint_unavailable').Status 429 'The rate-limited terminal fallback unexpectedly stored a tombstone.'
-  $secondId = [guid]::NewGuid().ToString()
-  Assert-Equal (Send-CandidateEvent $pair $secondId 5 0 'pending').Status 204 'A generation gap after a failed terminal fallback was not accepted.'
-  $lateFailedStart = Send-CandidateEvent $pair $failedId 4 0 'pending'
-  Assert-Equal $lateFailedStart.Status 409 'The server accepted a generation older than its recovered high-water mark.'
-  Assert-Equal (Send-CandidateEvent $pair $failedId 4 2 'streaming' 'stale generation').Status 409 'The server accepted a delayed failed generation delta.'
+  $failedSetId = [guid]::NewGuid().ToString()
+  $failedBranchId = [guid]::NewGuid().ToString()
+  $failedBranches = @($failedBranchId)
+  Assert-Equal (Send-CandidateEvent $pair $failedSetId 4 $failedBranchId 0 1 'error' 1 1 '' 'endpoint_unavailable' -StopSet -BranchIds $failedBranches).Status 429 'The rate-limited terminal fallback unexpectedly stored a tombstone.'
+  $currentSetId = [guid]::NewGuid().ToString()
+  $currentBranchId = [guid]::NewGuid().ToString()
+  Assert-Equal (Send-CandidateSetStart $pair $currentSetId 5 @($currentBranchId)).Status 204 'A generation gap after a failed terminal fallback was not accepted.'
+  $lateFailedStart = Send-CandidateSetStart $pair $failedSetId 4 $failedBranches
+  Assert-Equal $lateFailedStart.Status 409 'The server accepted a set generation older than its recovered high-water mark.'
+  Assert-Equal (Send-CandidateEvent $pair $failedSetId 4 $failedBranchId 0 2 'streaming' 1 1 'stale generation').Status 409 'The server accepted a delayed branch event from a retired set.'
   $stream = Open-Sse $pair.Claim.capability
   try {
-    do { $current = Read-SseCandidate $stream } until ($current.generation -eq 5)
-    Assert-Equal $current.candidateId $secondId 'Reconnect replayed a retired candidate.'
+    do { $current = Read-SseCandidate $stream } until ($current.setGeneration -eq 5)
+    Assert-Equal $current.setId $currentSetId 'Reconnect replayed a retired candidate set.'
     Assert-Equal $current.state 'pending' 'Reconnect did not replay the current candidate state.'
   } finally { Close-Sse $stream }
-  $limited = Send-BrowserCancel $pair.Claim.capability $pair.PairingId $secondId 5 $pair.Epoch
+  $limited = Send-BrowserCancel $pair.Claim.capability $pair.PairingId $currentSetId 5 $pair.Epoch -StopSet
   Assert-Equal $limited.Status 429 'The candidate cancellation limiter did not reject request 13.'
 }
 
 function Fill-CandidateStartLimit {
   $pair = New-SyntheticApiPair
   for ($generation = 1; $generation -le 6; $generation++) {
-    $candidateId = [guid]::NewGuid().ToString()
-    Assert-Equal (Send-CandidateEvent $pair $candidateId $generation 0 'pending').Status 204 'A synthetic in-limit candidate start failed.'
-    Assert-Equal (Send-CandidateEvent $pair $candidateId $generation 1 'completed').Status 204 'A synthetic candidate did not reach terminal state.'
+    $setId = [guid]::NewGuid().ToString()
+    $branchId = [guid]::NewGuid().ToString()
+    $branchIds = @($branchId)
+    Assert-Equal (Send-CandidateSetStart $pair $setId $generation $branchIds).Status 204 'A synthetic in-limit candidate set start failed.'
+    Assert-Equal (Send-CandidateEvent $pair $setId $generation $branchId 0 1 'completed' 1 1).Status 204 'A synthetic candidate branch did not reach terminal state.'
   }
 }
 
@@ -1105,7 +1759,7 @@ function Assert-NoCandidateEvent([string]$Capability) {
   try {
     try {
       $event = Read-SseCandidate $stream 1000
-      throw "A candidate event arrived for the refused start: $($event.generation)."
+      throw "A candidate event arrived for the refused start: $($event.setGeneration)."
     } catch {
       if ($_.Exception.Message -notmatch 'did not produce an event before its deadline') { throw }
     }
@@ -1115,7 +1769,7 @@ function Assert-NoCandidateEvent([string]$Capability) {
 function Test-PiGenerationGapRecovery {
   Fill-CandidateStartLimit
   for ($attempt = 1; $attempt -le 12; $attempt++) {
-    $cancelled = Send-BrowserCancel $script:claim.capability $script:claim.pairingId "rate-limit-$attempt" 1 $script:claim.pairEpoch
+    $cancelled = Send-BrowserCancel $script:claim.capability $script:claim.pairingId ([guid]::NewGuid().ToString()) 1 $script:claim.pairEpoch -StopSet
     Assert-Equal $cancelled.Status 204 'The synthetic cancellation prefill did not reach the documented limit.'
   }
   $stream = Open-Sse $script:claim.capability
@@ -1172,6 +1826,7 @@ function Test-UnavailableEndpoint([int]$Generation) {
 
 try {
   $script:phase = 'preflight'
+  if ($ControlsOnly -and $SyntheticStreamingOnly) { throw 'ControlsOnly and SyntheticStreamingOnly are mutually exclusive.' }
   New-Item -ItemType Directory -Force -Path $script:tempRoot,$script:configDir,$script:sessionDir,$script:projectDir,$script:evidenceDir | Out-Null
   Assert-True ($script:tempRoot.StartsWith($script:tempPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and [System.IO.Path]::GetFileName($script:tempRoot).StartsWith('baobab-pi-candidate-', [System.StringComparison]::OrdinalIgnoreCase)) 'The temporary test root is outside its task-owned temporary scope.'
   Save-ProcessInventory $script:processBefore
@@ -1180,7 +1835,7 @@ try {
   Assert-True ($apiUri.AbsolutePath -eq '/api/pi' -and -not $apiUri.Query -and -not $apiUri.UserInfo) 'ApiBase must be the loopback /api/pi root without credentials or query data.'
   Assert-True (Test-Path -LiteralPath $PiPath) 'The installed Pi executable was not found.'
   Assert-True ($OutputTokens -ge 1 -and $OutputTokens -le 32) 'OutputTokens must be between 1 and 32.'
-  if (-not $ControlsOnly) {
+  if (-not $ControlsOnly -and -not $SyntheticStreamingOnly) {
     Assert-True (Test-Path -LiteralPath $LlamaServerPath) 'The existing llama-server executable was not found.'
     Assert-True (Test-Path -LiteralPath $ModelPath) 'The existing converted F16 model file was not found.'
     Assert-True (Test-Path -LiteralPath $ChatTemplatePath) 'The reviewed generic base-text template was not found.'
@@ -1191,7 +1846,7 @@ try {
     $script:freeMemoryBytes = $availableMemoryBytes
   } else {
     $candidatePortListeners = @(Get-NetTCPConnection -State Listen -LocalPort $LlamaPort -ErrorAction SilentlyContinue)
-    Assert-Equal $candidatePortListeners.Count 0 'The controls-only check requires its unused candidate port to remain closed.'
+    Assert-Equal $candidatePortListeners.Count 0 'A no-model check requires its unused candidate port to remain closed.'
   }
   $health = Invoke-RestMethod -Uri ($apiUri.GetLeftPart([System.UriPartial]::Authority) + '/api/health') -TimeoutSec 5
   Assert-True ($null -ne $health) 'The isolated Baobab API is not healthy.'
@@ -1212,9 +1867,10 @@ try {
     (@{ type = 'message'; id = '10000001'; parentId = $null; timestamp = $stamp; message = @{ role = 'user'; content = $fixtureText; timestamp = $now } } | ConvertTo-Json -Compress -Depth 8)
   )
   [System.IO.File]::WriteAllLines($script:fixturePath, $fixtureLines, [System.Text.UTF8Encoding]::new($false))
-  [System.IO.File]::WriteAllText($script:providerProbeExtensionPath, (Get-PiProviderProbeSource), [System.Text.UTF8Encoding]::new($false))
+  $candidateModuleUri = [System.Uri]::new((Resolve-Path (Join-Path $PSScriptRoot '..\src\extension.ts')).Path).AbsoluteUri
+  [System.IO.File]::WriteAllText($script:providerProbeExtensionPath, (Get-PiProviderProbeSource $candidateModuleUri), [System.Text.UTF8Encoding]::new($false))
 
-  if (-not $ControlsOnly) {
+  if (-not $ControlsOnly -and -not $SyntheticStreamingOnly) {
     $script:phase = 'llama-server-start'
     $serverArgs = @('--model', (Resolve-Path $ModelPath).Path, '--host', '127.0.0.1', '--port', [string]$LlamaPort, '--ctx-size', '512', '--parallel', '1', '--n-gpu-layers', '0', '--alias', $ModelId, '--jinja', '--chat-template-file', (Resolve-Path $ChatTemplatePath).Path, '--log-file', (Join-Path $script:evidenceDir 'llama-server.log'))
     $serverStart = [System.Diagnostics.ProcessStartInfo]::new((Resolve-Path $LlamaServerPath).Path)
@@ -1284,8 +1940,11 @@ try {
   $state = Invoke-RpcResponse @{ type = 'get_state' }
   Assert-True $state.success 'Pi did not start in temporary RPC mode.'
   Add-TaskProcessDescendants $script:pi.Id 'Temporary Pi RPC'
-  $script:phase = 'provider-refresh-ownership'
-  Invoke-PiProviderProbe 'ownership' 'AGENT_PROVIDER_OWNERSHIP:refresh-stable:replacement-changed:cleanup-removed'
+  if (-not $SyntheticStreamingOnly) {
+    $script:phase = 'provider-refresh-ownership'
+    Invoke-PiProviderProbe 'ownership' 'AGENT_PROVIDER_OWNERSHIP:refresh-stable:replacement-changed:cleanup-removed'
+    Test-PiCandidateStatusRace
+  }
   $script:phase = 'pairing'
   $pair = New-PiPair
   $script:claim = $pair.Claim
@@ -1297,10 +1956,43 @@ try {
   $sessionHashBefore = (Get-FileHash -Algorithm SHA256 -LiteralPath $script:fixturePath).Hash
 
   if ($ControlsOnly) {
+    $script:phase = 'controls-set-identity-queue-replay'
+    Test-CandidateSetApiBoundaries
+    $script:phase = 'controls-set-byte-and-token-budgets'
+    Test-CandidateSetBudgets
+    Wait-CandidateStartWindow
+    $script:phase = 'controls-set-event-budget'
+    Test-CandidateSetEventBudget
+    Wait-CandidateStartWindow
     $script:phase = 'controls-cancellation-generation-replay'
     Test-GenerationRaceAndRateLimit
     $script:phase = 'controls-provider-collision-cleanup'
     Test-PiCandidateProviderCollision 0
+  } elseif ($SyntheticStreamingOnly) {
+    $script:phase = 'branch-cancellation-sibling-completion'
+    Wait-CancellationWindow
+    Test-SyntheticCandidateCancellation 1 -RejectSecondCommand
+
+    $script:phase = 'branch-failure-sibling-completion'
+    Test-SyntheticCandidateFailureSibling 2
+
+    Wait-CandidateStartWindow
+    $script:phase = 'branch-and-set-timeout-isolation'
+    Test-SyntheticCandidateTimeouts 3
+
+    Wait-CandidateStartWindow
+    $script:phase = 'whole-set-stop-queued-cancellation'
+    Test-SyntheticCandidateSetStop 4
+
+    Wait-CandidateStartWindow
+    $script:phase = 'endpoint-rejection'
+    Test-UnavailableEndpoint 5
+    Test-RedirectFailure 'discovery' 6
+    Test-RedirectFailure 'template' 7
+    Test-RedirectFailure 'provider' 8
+
+    $script:phase = 'synthetic-disable-cancels-set'
+    Test-SyntheticCandidateSetDisable 9
   } else {
     $script:phase = 'failed-start-generation-recovery'
     Test-PiGenerationGapRecovery
@@ -1309,26 +2001,36 @@ try {
     Assert-Equal (Get-FileHash -Algorithm SHA256 -LiteralPath $script:fixturePath).Hash $sessionHashBefore 'Candidate generation changed the Pi session file.'
     Invoke-PiPrompt '/baobab status'
 
-    $script:phase = 'browser-cancellation'
+    $script:phase = 'branch-cancellation-sibling-completion'
     Wait-CancellationWindow
-    Test-SyntheticCandidateCancellation 3 -BrowserCancel
+    Test-SyntheticCandidateCancellation 3 -RejectSecondCommand
 
-    $script:phase = 'pi-cancellation'
-    Test-SyntheticCandidateCancellation 4 -RejectSecondCommand
+    $script:phase = 'branch-failure-sibling-completion'
+    Test-SyntheticCandidateFailureSibling 4
+
+    Wait-CandidateStartWindow
+    $script:phase = 'branch-and-set-timeout-isolation'
+    Test-SyntheticCandidateTimeouts 5
+
+    $script:phase = 'whole-set-stop-queued-cancellation'
+    Test-SyntheticCandidateSetStop 6
 
     $script:phase = 'endpoint-rejection'
-    Test-UnavailableEndpoint 5
-    Test-RedirectFailure 'discovery' 6
-    Test-RedirectFailure 'template' 7
     Wait-CandidateStartWindow
-    Test-RedirectFailure 'provider' 8
+    Test-UnavailableEndpoint 7
+    Test-RedirectFailure 'discovery' 8
+    Test-RedirectFailure 'template' 9
+    Test-RedirectFailure 'provider' 10
     $script:phase = 'generation-replay-and-rate-limits'
     Test-GenerationRaceAndRateLimit
-    Test-PiCandidateProviderCollision 8
+    Test-PiCandidateProviderCollision 10
+    Test-SyntheticCandidateSetDisable 11
   }
   $script:phase = 'final-revoke-capability'
-  $revoked = Send-Api 'POST' '/sessions/revoke' $script:claim.capability $null
-  Assert-Equal $revoked.Status 204 'The synthetic Pi pair did not revoke.'
+  if (-not $script:claimRevoked) {
+    $revoked = Send-Api 'POST' '/sessions/revoke' $script:claim.capability $null
+    Assert-Equal $revoked.Status 204 'The synthetic Pi pair did not revoke.'
+  }
   $script:phase = 'final-revoke-revoked-snapshot'
   $stillAuthorized = Send-Api 'GET' '/sessions/snapshot' $script:claim.capability $null
   Assert-Equal $stillAuthorized.Status 401 'The revoked capability still reads the Pi snapshot.'

@@ -1,5 +1,5 @@
 import { BACKEND_URL } from './backend';
-import type { PiCandidateEvent, PiPairingClaim, PiSessionSnapshot, PiSessionStreamEvent } from '../types/piSession';
+import type { PiCandidateSetEvent, PiPairingClaim, PiSessionSnapshot, PiSessionStreamEvent } from '../types/piSession';
 
 const PI_API_URL = `${BACKEND_URL}/api/pi`;
 const MAX_SNAPSHOT_BYTES = 512 * 1024;
@@ -7,6 +7,7 @@ const MAX_SSE_EVENT_BYTES = MAX_SNAPSHOT_BYTES + 2 * 1024;
 const MAX_CANDIDATE_BYTES = 64 * 1024;
 const MAX_CANDIDATE_DELTA_BYTES = 8 * 1024;
 const MAX_CANDIDATE_EVENTS = 1024;
+const MAX_CANDIDATE_REQUESTED_TOKENS = 256;
 const CANDIDATE_ERROR_CODES = new Set([
   'endpoint_unavailable',
   'model_unavailable',
@@ -15,6 +16,8 @@ const CANDIDATE_ERROR_CODES = new Set([
   'provider_error',
   'output_limit',
   'request_timeout',
+  'branch_timeout',
+  'set_timeout',
   'stale_session',
   'user_cancelled',
 ]);
@@ -85,40 +88,63 @@ async function streamError(response: Response): Promise<PiSessionApiError> {
   return new PiSessionApiError(`Pi session stream request failed (${response.status}).`, response.status);
 }
 
-function parseCandidateEvent(value: unknown): PiCandidateEvent {
+function parseCandidateEvent(value: unknown): PiCandidateSetEvent {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new PiSessionApiError('Pi candidate event is invalid.');
   }
-  const event = value as Partial<PiCandidateEvent>;
-  const allowedKeys = ['type', 'pairingId', 'bridgeId', 'sessionId', 'pairEpoch', 'candidateId', 'baseEntryId',
-    'generation', 'snapshotSequence', 'sequence', 'state', 'modelId', 'delta', 'text', 'errorCode', 'replay'];
+  const event = value as Partial<PiCandidateSetEvent>;
+  const isStreamingControlUpdate = event.state === 'streaming' &&
+    (event.cancelRequested === true || event.setStopRequested === true);
+  const allowedKeys = ['type', 'pairingId', 'bridgeId', 'sessionId', 'pairEpoch', 'setId', 'setGeneration',
+    'baseEntryId', 'snapshotSequence', 'branchId', 'branchIndex', 'branchCount', 'branchSequence',
+    'setState', 'state', 'setStopRequested', 'outputExpired', 'cancelRequested', 'modelId', 'requestedTokensPerBranch',
+    'requestedTokensTotal', 'delta', 'text', 'errorCode', 'replay'];
   if (event.type !== 'candidate' || typeof event.pairingId !== 'string' ||
       typeof event.bridgeId !== 'string' || typeof event.sessionId !== 'string' ||
-      typeof event.pairEpoch !== 'string' || typeof event.candidateId !== 'string' ||
+      typeof event.pairEpoch !== 'string' || typeof event.setId !== 'string' ||
+      !Number.isSafeInteger(event.setGeneration) || (event.setGeneration ?? 0) < 1 ||
+      typeof event.branchId !== 'string' ||
       typeof event.baseEntryId !== 'string' || typeof event.modelId !== 'string' ||
-      !Number.isSafeInteger(event.generation) || (event.generation ?? 0) < 1 ||
       !Number.isSafeInteger(event.snapshotSequence) || (event.snapshotSequence ?? -1) < 0 ||
-      !Number.isSafeInteger(event.sequence) || (event.sequence ?? -1) < 0 || (event.sequence ?? MAX_CANDIDATE_EVENTS) >= MAX_CANDIDATE_EVENTS ||
-      !['pending', 'streaming', 'completed', 'cancelled', 'error'].includes(String(event.state)) ||
+      !Number.isSafeInteger(event.branchIndex) || (event.branchIndex ?? -1) < 0 || (event.branchIndex ?? 2) > 1 ||
+      (event.branchCount !== 1 && event.branchCount !== 2) || (event.branchIndex ?? 2) >= (event.branchCount ?? 0) ||
+      !Number.isSafeInteger(event.branchSequence) || (event.branchSequence ?? -1) < 0 ||
+      (event.branchSequence ?? MAX_CANDIDATE_EVENTS) >= MAX_CANDIDATE_EVENTS ||
+      !['active', 'stopping', 'completed', 'stopped', 'error'].includes(String(event.setState)) ||
+      !['queued', 'pending', 'streaming', 'completed', 'cancelled', 'error'].includes(String(event.state)) ||
+      typeof event.setStopRequested !== 'boolean' || typeof event.outputExpired !== 'boolean' ||
+      typeof event.cancelRequested !== 'boolean' ||
+      !Number.isSafeInteger(event.requestedTokensPerBranch) || (event.requestedTokensPerBranch ?? 0) < 1 ||
+      (event.requestedTokensPerBranch ?? 129) > 128 ||
+      !Number.isSafeInteger(event.requestedTokensTotal) ||
+      event.requestedTokensTotal !== (event.requestedTokensPerBranch ?? 0) * (event.branchCount ?? 0) ||
+      (event.requestedTokensTotal ?? MAX_CANDIDATE_REQUESTED_TOKENS + 1) > MAX_CANDIDATE_REQUESTED_TOKENS ||
       (event.delta !== undefined && typeof event.delta !== 'string') ||
       (event.text !== undefined && typeof event.text !== 'string') ||
       (event.replay !== undefined && typeof event.replay !== 'boolean') ||
       Object.keys(value).some((key) => !allowedKeys.includes(key)) ||
       (event.errorCode !== undefined && !CANDIDATE_ERROR_CODES.has(event.errorCode)) ||
       (event.replay ? (typeof event.text !== 'string' || event.delta !== undefined) : event.text !== undefined) ||
-      (event.state === 'pending' && (event.sequence !== 0 || event.delta !== undefined || event.errorCode !== undefined)) ||
-      (event.state === 'streaming' && (!event.replay && (typeof event.delta !== 'string' || event.delta.length === 0) || event.errorCode !== undefined)) ||
+      (event.state !== 'streaming' && event.delta !== undefined) ||
+      (event.state === 'queued' && (event.branchSequence !== 0 || event.delta !== undefined || event.errorCode !== undefined)) ||
+      (event.state === 'pending' && (event.delta !== undefined || event.errorCode !== undefined)) ||
+      (event.state === 'streaming' &&
+        (event.errorCode !== undefined ||
+          (isStreamingControlUpdate
+            ? (event.cancelRequested !== true || event.delta !== undefined)
+            : (!event.replay && (typeof event.delta !== 'string' || event.delta.length === 0))))) ||
       (event.state === 'error' && event.errorCode === undefined) ||
-      (event.state === 'completed' && event.errorCode !== undefined)) {
+      (event.state === 'completed' && event.errorCode !== undefined) ||
+      (event.outputExpired && (!event.replay || event.delta !== undefined || event.text !== ''))) {
     throw new PiSessionApiError('Pi candidate event is invalid.');
   }
   const eventBytes = new TextEncoder().encode(JSON.stringify(event)).byteLength;
-  if (eventBytes > MAX_CANDIDATE_BYTES * 6 + 2 * 1024 ||
+  if (eventBytes > MAX_CANDIDATE_BYTES * 6 + 4 * 1024 ||
       (event.delta !== undefined && new TextEncoder().encode(event.delta).byteLength > MAX_CANDIDATE_DELTA_BYTES) ||
       (event.text !== undefined && new TextEncoder().encode(event.text).byteLength > MAX_CANDIDATE_BYTES)) {
     throw new PiSessionApiError('Pi candidate event exceeded its size limit.');
   }
-  return event as PiCandidateEvent;
+  return event as PiCandidateSetEvent;
 }
 
 export async function claimPiPairingCode(code: string, signal?: AbortSignal): Promise<PiPairingClaim> {
@@ -184,9 +210,11 @@ export async function revokePiSession(capability: string): Promise<void> {
 export async function cancelPiCandidate(
   capability: string,
   pairingId: string,
-  candidateId: string,
-  generation: number,
+  setId: string,
+  setGeneration: number,
   pairEpoch: string,
+  branchId?: string,
+  stopSet = false,
 ): Promise<void> {
   const response = await fetch(`${PI_API_URL}/sessions/candidates/cancel`, {
     method: 'POST',
@@ -194,7 +222,7 @@ export async function cancelPiCandidate(
     credentials: 'omit',
     cache: 'no-store',
     signal: AbortSignal.timeout(3_000),
-    body: JSON.stringify({ pairingId, candidateId, generation, pairEpoch }),
+    body: JSON.stringify({ pairingId, setId, setGeneration, pairEpoch, ...(branchId ? { branchId } : {}), ...(stopSet ? { stopSet: true } : {}) }),
   });
   if (!response.ok && response.status !== 410) throw await readError(response);
 }
