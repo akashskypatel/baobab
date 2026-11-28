@@ -250,6 +250,14 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     }
   };
 
+  const handleFocusCandidateBranch = (setId: string, generation: number, branchId: string) => {
+    usePiSessionStore.getState().focusCandidateBranch(setId, generation, branchId);
+  };
+
+  const handleRejectCandidateBranch = (setId: string, generation: number, branchId: string, rejected: boolean) => {
+    usePiSessionStore.getState().setCandidateBranchRejected(setId, generation, branchId, rejected);
+  };
+
   const handleStopCandidateSet = async () => {
     const current = usePiSessionStore.getState();
     if (!current.capability || !current.pairingId || !current.pairEpoch || !current.candidateSet) return;
@@ -277,6 +285,27 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
       {branch.state === 'completed' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Branch complete. Review the model output before use.</p>}
       {branch.state === 'cancelled' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">{branch.errorCode === 'set_timeout' ? 'The set deadline expired; this branch did not start or continue.' : 'Branch stopped. Partial text remains in memory until the set is cleared.'}</p>}
       {branch.state === 'error' && <p role="alert" className="mt-2 text-[10px] text-[var(--color-warning)]">{candidateErrorText(branch.errorCode)}</p>}
+      {branch.state === 'completed' && !set.outputExpired && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span className="text-[10px] text-[var(--color-text-muted)]">
+            {set.reviewFocusBranchId === branch.branchId ? 'Focused for review' : 'Not focused'}
+            {set.rejectedBranchIds.includes(branch.branchId) ? ' · Rejected' : ''}
+          </span>
+          <button type="button" onClick={() => handleFocusCandidateBranch(set.setId, set.generation, branch.branchId)}
+            aria-label={`${set.reviewFocusBranchId === branch.branchId ? 'Focused' : 'Focus'} Branch ${branch.branchIndex + 1} for review`}
+            aria-pressed={set.reviewFocusBranchId === branch.branchId}
+            className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
+            {set.reviewFocusBranchId === branch.branchId ? 'Focused' : 'Focus for review'}
+          </button>
+          <button type="button" onClick={() => handleRejectCandidateBranch(set.setId, set.generation, branch.branchId, !set.rejectedBranchIds.includes(branch.branchId))}
+            aria-label={`${set.rejectedBranchIds.includes(branch.branchId) ? 'Undo rejection for' : 'Reject'} Branch ${branch.branchIndex + 1}`}
+            aria-pressed={set.rejectedBranchIds.includes(branch.branchId)}
+            className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
+            {set.rejectedBranchIds.includes(branch.branchId) ? 'Undo rejection' : 'Reject'}
+          </button>
+          <p className="w-full text-[10px] text-[var(--color-text-muted)]">Review focus and rejection do not change generation status, output text, or the Pi session.</p>
+        </div>
+      )}
       {!set.stopRequested && !branch.cancelRequested && ['queued', 'pending', 'streaming'].includes(branch.state) && (
         <button type="button" onClick={() => void handleCancelBranch(branch.branchId)}
           className="mt-2 rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">

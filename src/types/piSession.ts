@@ -100,6 +100,8 @@ export interface PiCandidateSet {
   requestedTokensPerBranch: number;
   requestedTokensTotal: number;
   branches: PiCandidateBranch[];
+  reviewFocusBranchId: string | null;
+  rejectedBranchIds: string[];
   errorCode?: PiCandidateErrorCode;
 }
 

@@ -18,6 +18,8 @@ interface PiSessionState {
   setPairing: (claim: PiPairingClaim) => void;
   setSnapshot: (snapshot: PiSessionSnapshot) => void;
   setCandidateEvent: (event: PiCandidateSetEvent) => void;
+  focusCandidateBranch: (setId: string, generation: number, branchId: string) => void;
+  setCandidateBranchRejected: (setId: string, generation: number, branchId: string, rejected: boolean) => void;
   setConnection: (connection: PiSessionConnection, error?: string | null, pairingId?: string) => void;
   clearPairing: (connection?: 'unpaired' | 'expired' | 'revoked', pairingId?: string) => void;
 }
@@ -162,9 +164,32 @@ export const usePiSessionStore = create<PiSessionState>((set) => ({
         requestedTokensPerBranch: event.requestedTokensPerBranch,
         requestedTokensTotal: event.requestedTokensTotal,
         branches,
+        reviewFocusBranchId: event.outputExpired ? null : current?.reviewFocusBranchId ?? null,
+        rejectedBranchIds: event.outputExpired ? [] : current?.rejectedBranchIds ?? [],
         ...(event.errorCode ? { errorCode: event.errorCode } : {}),
       },
     };
+  }),
+  focusCandidateBranch: (setId, generation, branchId) => set((state) => {
+    const candidateSet = state.candidateSet;
+    const branch = candidateSet?.branches.find((item) => item.branchId === branchId);
+    if (!candidateSet || candidateSet.pairingId !== state.pairingId || candidateSet.bridgeId !== state.bridgeId ||
+        candidateSet.sessionId !== state.sessionId || candidateSet.pairEpoch !== state.pairEpoch ||
+        candidateSet.setId !== setId || candidateSet.generation !== generation ||
+        candidateSet.outputExpired || branch?.state !== 'completed') return state;
+    return { candidateSet: { ...candidateSet, reviewFocusBranchId: branchId } };
+  }),
+  setCandidateBranchRejected: (setId, generation, branchId, rejected) => set((state) => {
+    const candidateSet = state.candidateSet;
+    const branch = candidateSet?.branches.find((item) => item.branchId === branchId);
+    if (!candidateSet || candidateSet.pairingId !== state.pairingId || candidateSet.bridgeId !== state.bridgeId ||
+        candidateSet.sessionId !== state.sessionId || candidateSet.pairEpoch !== state.pairEpoch ||
+        candidateSet.setId !== setId || candidateSet.generation !== generation ||
+        candidateSet.outputExpired || branch?.state !== 'completed') return state;
+    const rejectedBranchIds = rejected
+      ? Array.from(new Set([...candidateSet.rejectedBranchIds, branchId]))
+      : candidateSet.rejectedBranchIds.filter((id) => id !== branchId);
+    return { candidateSet: { ...candidateSet, rejectedBranchIds } };
   }),
   setConnection: (connection, error, pairingId) => set((state) => {
     if (pairingId && state.pairingId !== pairingId) return state;
