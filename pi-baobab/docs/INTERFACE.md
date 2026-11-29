@@ -283,6 +283,12 @@ Use installed Pi 1.6.1, temporary Pi configuration/session data, and a fresh loo
 
 The committed implementation and runner define the target acceptance boundary. Bounded compiler, synthetic runner, store, parser-consumer, R23, and R24 evidence is recorded in SRS section 21.4. R23 covers branch-only cancellation and sibling completion/output retention; sibling streaming remains store-only evidence. R24-r2 covers Stop all cancellation and Revoke clearing; only Branch 1 streaming was observed in the UI. Historical failures remain documented. Full section 23.2 and full FV-002 remain incomplete.
 
+### Current source implementation: bounded synthetic validation only
+The source-only `/baobab capture-context` path asks for explicit, one-use consent to access Pi's full public session projection. The SDK accessor may materialize stored system messages, tool calls/results, custom entries, and multimodal blocks. The codec preserves native `branchSummary` and `compactionSummary` roles and fields, source-entry IDs, projection-entry/message/content-block ordinals, and a separately labeled extension-local capture ordinal; the bridge snapshot sequence is only a freshness prerequisite. It normalizes allowlisted metadata and supported text/tool-call blocks; any unsupported message/block discards the entire result. The serialized value remains command-local and is discarded; the user sees fixed status/counts. The current source passed 201 dynamic synthetic assertions and strict two-file tsc with --skipLibCheck.
+The check uses in-memory Pi API/session/UI stubs and intercepted loopback fetches; it did not exercise a real Pi session or visible confirm dialog. Live Pi capture, all context-edit/event lifecycle behavior, complete applicable context, effective system/tools, provider transforms/final payload, endpoint identity, generation readiness, persistence, and writeback remain unverified. Consent v1 and candidate/cancel behavior are unchanged. This is not PI-004 completion.
+
+
+
 ### Shared runner scope
 
 The runner uses actual Pi 1.6.1 commands and API routes with synthetic branch text. Its loopback fixture provides deterministic provider failure, cancellation, whole-set stop, and timeout behavior. The runner also keeps one separate bounded F16 completion scenario. It records safe candidate state, branch index, set generation, branch sequence, enumerated warnings, and cleanup records. It does not record pairing codes, bearer capabilities, RPC IDs, prompt text, output text, or raw notification text.

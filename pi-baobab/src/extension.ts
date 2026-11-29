@@ -1,6 +1,14 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Context } from "@earendil-works/pi-ai";
+import {
+  CONTEXT_CLASSES,
+  SCOPE_PROJECTION_ACCESS_SCOPE,
+  SCOPE_PROJECTION_CONSENT_VERSION,
+  SCOPE_PROJECTION_DESTINATION_ID,
+  serializeScopeProjectionForCallerValidatedGrant,
+  type ScopeProjectionResult,
+} from "./context-envelope.js";
 
 const API_BASE = "http://127.0.0.1:3001/api/pi";
 const PAIRING_LIFETIME_MS = 5 * 60_000;
@@ -15,6 +23,7 @@ const CANDIDATE_DISCOVERY_TIMEOUT_MS = 3_000;
 const CANDIDATE_TIMEOUT_MS = 120_000;
 const CANDIDATE_SET_TIMEOUT_MS = 240_000;
 const CANDIDATE_STATUS_INTERVAL_MS = 500;
+const SCOPE_PROJECTION_GRANT_LIFETIME_MS = 60_000;
 const CANDIDATE_MAX_OUTPUT_TOKENS = 128;
 const CANDIDATE_MAX_SET_OUTPUT_TOKENS = 256;
 const CANDIDATE_MAX_OUTPUT_BYTES = 64 * 1024;
@@ -144,6 +153,15 @@ interface CandidateCapabilityTarget {
   readonly adapterInterfaceRevision: number;
 }
 
+interface ScopeProjectionCaptureOperation {
+  controller: AbortController;
+  contextRevision: number;
+  leafId: string;
+  snapshotSequence: number;
+  captureOrdinal: number;
+  pairEpoch: string;
+}
+
 type CandidateCapabilityFact = Readonly<{
   name: string;
   adapterExposure: "EXPOSED" | "NOT EXPOSED" | "ABORT SIGNAL ONLY" | "UNKNOWN";
@@ -176,6 +194,8 @@ interface PairSession {
   candidateSetGeneration: number;
   candidateSet: CandidateSetRun | null;
   candidateTarget: CandidateCapabilityTarget | null;
+  contextRevision: number;
+  contextCaptureOperation: ScopeProjectionCaptureOperation | null;
 }
 
 export function formatCandidateCapabilityReport(pair: Pick<PairSession,
@@ -214,6 +234,13 @@ class CandidateFailure extends Error {
 
 let activePair: PairSession | null = null;
 let runtimeEpoch = 0;
+let scopeProjectionCaptureOrdinal = 0;
+
+function invalidateScopeProjectionCapture(pair: PairSession | null): void {
+  if (!pair) return;
+  pair.contextRevision++;
+  pair.contextCaptureOperation?.controller.abort("session_context_changed");
+}
 
 function isCurrentPair(pair: PairSession, ctx: ExtensionContext): boolean {
   return activePair === pair && pair.runtimeEpoch === runtimeEpoch &&
@@ -443,6 +470,7 @@ async function cancelRegistration(pair: PairSession): Promise<void> {
 
 async function stopSpecificPair(pair: PairSession, reason: string, notifyServer: boolean): Promise<void> {
   if (pair.stopping) return pair.stopping;
+  invalidateScopeProjectionCapture(pair);
   if (activePair === pair) {
     activePair = null;
     runtimeEpoch += 1;
@@ -584,6 +612,8 @@ async function pairSession(ctx: ExtensionContext): Promise<void> {
     candidateSetGeneration: 0,
     candidateSet: null,
     candidateTarget: null,
+    contextRevision: 0,
+    contextCaptureOperation: null,
   };
   activePair = pair;
   try {
@@ -637,6 +667,109 @@ function reportStatus(ctx: ExtensionContext): void {
     message = "Baobab pairing is waiting for the local code exchange.";
   }
   ctx.ui.notify(`${message}\n${formatCandidateCapabilityReport(activePair)}`, level);
+}
+
+function scopeProjectionCaptureIsCurrent(
+  pair: PairSession,
+  operation: ScopeProjectionCaptureOperation,
+  ctx: ExtensionContext,
+): boolean {
+  const snapshot = pair.latestSnapshot;
+  return pair.contextCaptureOperation === operation && pair.contextRevision === operation.contextRevision &&
+    activePair === pair && pair.runtimeEpoch === runtimeEpoch && !pair.controller.signal.aborted &&
+    pair.approved && pair.connected && pair.pairEpoch === operation.pairEpoch && !pair.candidateSet &&
+    ctx.sessionManager.getSessionId() === pair.sessionId && ctx.sessionManager.getLeafId() === operation.leafId &&
+    !!snapshot && snapshot.state === "idle" && snapshot.sequence === operation.snapshotSequence && pair.sequence === operation.snapshotSequence &&
+    pair.sentSnapshotSequence === operation.snapshotSequence && pair.queue.length === 0 && !pair.sending && !pair.needsSnapshot && ctx.hasUI &&
+    ctx.isIdle() && !operation.controller.signal.aborted;
+}
+
+async function captureScopeProjection(ctx: ExtensionContext): Promise<void> {
+  if (!ctx.hasUI) {
+    ctx.ui.notify("Context capture requires an interactive Pi client.", "warning");
+    return;
+  }
+  const pair = activePair;
+  const snapshot = pair?.latestSnapshot;
+  const sessionId = ctx.sessionManager.getSessionId();
+  const leafId = ctx.sessionManager.getLeafId();
+  if (!pair || !pair.approved || !pair.connected || !pair.pairEpoch || pair.candidateSet || pair.contextCaptureOperation ||
+      !snapshot || snapshot.state !== "idle" || pair.sequence !== snapshot.sequence || pair.sentSnapshotSequence !== snapshot.sequence ||
+      pair.queue.length !== 0 || pair.sending || pair.needsSnapshot || sessionId !== pair.sessionId || !leafId || !ctx.isIdle()) {
+    ctx.ui.notify("Context capture requires an approved pair and a current idle session.", "warning");
+    return;
+  }
+
+  const expiresAtMs = Date.now() + SCOPE_PROJECTION_GRANT_LIFETIME_MS;
+  const operation: ScopeProjectionCaptureOperation = {
+    controller: new AbortController(),
+    contextRevision: pair.contextRevision,
+    leafId,
+    snapshotSequence: snapshot.sequence,
+    captureOrdinal: ++scopeProjectionCaptureOrdinal,
+    pairEpoch: pair.pairEpoch,
+  };
+  pair.contextCaptureOperation = operation;
+  let projection: unknown;
+  let result: ScopeProjectionResult | null = null;
+  try {
+    const confirmed = await ctx.ui.confirm(
+      "Allow one-time access to the public Pi session projection?",
+      "After you confirm, Baobab will read the entire public session projection returned by Pi's read-only projection API. It may include user/assistant messages, tool calls and results, context edits, compaction summaries, system messages stored in compaction entries, custom blocks, and multimodal blocks. This projection is copied only into extension memory for this command. No model request, network transmission, tool execution, or Pi writeback will occur. Content may contain secrets; recognized credential-shaped JSON keys are refused, but arbitrary text is not scanned. Unsupported content causes the entire capture to be discarded. The effective live system prompt, active tool definitions outside the projection, and final provider request are not established by this capture. Consent is one-use and captures the latest projection after confirmation.",
+      { timeout: SCOPE_PROJECTION_GRANT_LIFETIME_MS, signal: operation.controller.signal, blockedKind: "permission" },
+    );
+    if (!confirmed || Date.now() >= expiresAtMs || !scopeProjectionCaptureIsCurrent(pair, operation, ctx)) {
+      ctx.ui.notify("Context capture was not performed because consent was declined, expired, or the session changed.", "warning");
+      return;
+    }
+
+    const currentBinding = {
+      destinationId: SCOPE_PROJECTION_DESTINATION_ID,
+      pairingId: pair.pairingId,
+      sessionId: pair.sessionId,
+      pairEpoch: operation.pairEpoch,
+      sourceLeafId: operation.leafId,
+      sourceSequence: operation.captureOrdinal,
+      adapterInterfaceRevision: CANDIDATE_ADAPTER_INTERFACE_REVISION,
+    };
+    const grant = {
+      consentVersion: SCOPE_PROJECTION_CONSENT_VERSION,
+      allowedClasses: CONTEXT_CLASSES,
+      expiresAtMs,
+      revoked: false,
+      binding: currentBinding,
+    };
+    projection = ctx.sessionManager.buildSessionProjection();
+    result = serializeScopeProjectionForCallerValidatedGrant({
+      currentBinding,
+      grant,
+      expectedConsentVersion: SCOPE_PROJECTION_CONSENT_VERSION,
+      requestedClasses: CONTEXT_CLASSES,
+      accessScope: SCOPE_PROJECTION_ACCESS_SCOPE,
+      sourceSequenceKind: "extension-local-capture-ordinal",
+      nowMs: Date.now(),
+      projection,
+    });
+    if (!scopeProjectionCaptureIsCurrent(pair, operation, ctx)) {
+      ctx.ui.notify("Context capture was discarded because the Pi session changed during capture.", "warning");
+      return;
+    }
+    if (result.status === "scope-projection-serialized") {
+      ctx.ui.notify(
+        `In-memory context projection normalized and discarded: ${result.projectedMessageCount} messages, ${result.contentBlockCount} supported content blocks. Applicable context coverage and generation readiness remain unknown.`,
+        "info",
+      );
+    } else {
+      ctx.ui.notify(`Context projection was discarded (${result.status}${"reason" in result ? `: ${result.reason}` : ""}). No partial capture was retained.`, "warning");
+    }
+  } catch {
+    ctx.ui.notify("Context capture failed. No capture was retained.", "warning");
+  } finally {
+    projection = undefined;
+    result = null;
+    operation.controller.abort("capture_finished");
+    if (pair.contextCaptureOperation === operation) pair.contextCaptureOperation = null;
+  }
 }
 
 function parseCandidateRequest(args: string): CandidateRequest {
@@ -1231,6 +1364,10 @@ async function startCandidate(pi: ExtensionAPI, rawArgs: string, ctx: ExtensionC
     ctx.ui.notify("Pair this Pi session before starting a candidate.", "warning");
     return;
   }
+  if (pair.contextCaptureOperation) {
+    ctx.ui.notify("A context capture is awaiting completion for this Pi session.", "warning");
+    return;
+  }
   if (pair.candidateSet) {
     ctx.ui.notify("A candidate set is already active for this Pi session.", "warning");
     return;
@@ -1471,7 +1608,7 @@ async function startCandidate(pi: ExtensionAPI, rawArgs: string, ctx: ExtensionC
 
 export default function registerBaobabExtension(pi: ExtensionAPI): void {
   pi.registerCommand("baobab", {
-    description: "Pair, inspect, generate a local candidate, or disable Baobab session sync",
+    description: "Pair, inspect, capture Pi context once, generate a local candidate, or disable Baobab session sync",
     handler: async (args, ctx) => {
       const trimmed = args.trim();
       const separator = trimmed.search(/\s/);
@@ -1479,6 +1616,7 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
       const commandArgs = separator < 0 ? "" : trimmed.slice(separator + 1).trim();
       if (command === "pair") await pairSession(ctx);
       else if (command === "status") reportStatus(ctx);
+      else if (command === "capture-context") await captureScopeProjection(ctx);
       else if (command === "candidate") {
         const pairBefore = activePair;
         const candidateSetBefore = pairBefore?.candidateSet ?? null;
@@ -1497,24 +1635,27 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
         await stopPair("user_disabled", true);
         ctx.ui.notify("Baobab session sync is disabled.", "info");
       } else {
-        ctx.ui.notify("Use /baobab pair, /baobab status, /baobab candidate, /baobab cancel, or /baobab disable.", "info");
+        ctx.ui.notify("Use /baobab pair, /baobab status, /baobab capture-context, /baobab candidate, /baobab cancel, or /baobab disable.", "info");
       }
     },
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    invalidateScopeProjectionCapture(activePair);
     if (activePair && ctx.sessionManager.getSessionId() !== activePair.sessionId) {
       await stopPair("session_changed", true);
     }
   });
 
   pi.on("session_before_switch", async (_event, ctx) => {
+    invalidateScopeProjectionCapture(activePair);
     if (activePair && ctx.sessionManager.getSessionId() === activePair.sessionId) {
       await stopPair("session_switch", true);
     }
   });
 
   pi.on("session_before_fork", async (_event, ctx) => {
+    invalidateScopeProjectionCapture(activePair);
     if (activePair && ctx.sessionManager.getSessionId() === activePair.sessionId) {
       await stopPair("session_fork", true);
     }
@@ -1522,12 +1663,14 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
 
   pi.on("session_tree", async (_event, ctx) => {
     if (activePair) {
+      invalidateScopeProjectionCapture(activePair);
       await cancelCandidateSet(activePair, "stale_session");
       queueSnapshot(activePair, ctx, "idle");
     }
   });
 
   pi.on("turn_start", async (_event, ctx) => {
+    invalidateScopeProjectionCapture(activePair);
     if (activePair?.approved) {
       await cancelCandidateSet(activePair, "stale_session");
       queueSnapshot(activePair, ctx, "running");
@@ -1535,25 +1678,45 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("turn_end", async (_event, ctx) => {
+    invalidateScopeProjectionCapture(activePair);
     if (activePair) queueSnapshot(activePair, ctx, "idle");
   });
 
   pi.on("agent_settled", async (_event, ctx) => {
+    invalidateScopeProjectionCapture(activePair);
     if (activePair) queueSnapshot(activePair, ctx, "idle");
   });
 
   pi.on("session_compact", async (_event, ctx) => {
     if (activePair) {
+      invalidateScopeProjectionCapture(activePair);
       await cancelCandidateSet(activePair, "stale_session");
       queueSnapshot(activePair, ctx, "idle");
     }
   });
 
   pi.on("model_select", (event) => {
+    invalidateScopeProjectionCapture(activePair);
     if (activePair?.candidateSet) {
       activePair.candidateSet.keepProvider = event.model.provider === CANDIDATE_PROVIDER_ID;
     }
   });
+
+  pi.on("session_before_tree", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("session_before_compact", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("context", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("context_with_system", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("before_provider_request", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("message_start", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("message_update", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("message_end", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("tool_execution_start", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("tool_execution_end", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("thinking_level_select", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("agent_start", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("agent_end", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("agent_before_settle", () => invalidateScopeProjectionCapture(activePair));
+  pi.on("input", () => invalidateScopeProjectionCapture(activePair));
 
   pi.on("session_shutdown", async () => {
     await stopPair("session_shutdown", true);
