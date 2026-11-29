@@ -23,6 +23,21 @@ const CANDIDATE_MAX_EVENTS = 1024;
 const CANDIDATE_INPUT_BYTES = 512 * 1024;
 const CANDIDATE_HTTP_BODY_BYTES = CANDIDATE_INPUT_BYTES * 6 + 8 * 1024;
 const CANDIDATE_INSTRUCTION = "Generate one alternative user-facing continuation to the visible Pi branch. Return only the candidate text.";
+const CAPABILITY_REPORT_FORMAT_REVISION = 1;
+const CANDIDATE_ADAPTER_INTERFACE_REVISION = 1;
+const CANDIDATE_CAPABILITY_FACTS: readonly CandidateCapabilityFact[] = Object.freeze([
+  Object.freeze({ name: "reasoning access", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "candidateModelConfig.reasoning=false" } as const),
+  Object.freeze({ name: "streamed generation", adapterExposure: "EXPOSED", engineSupport: "UNKNOWN", evidence: "modelRegistry.streamSimple request path" } as const),
+  Object.freeze({ name: "partial generation", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "streamed deltas are not a deliberate stop-before-completion or resumable checkpoint operation" } as const),
+  Object.freeze({ name: "cancellation", adapterExposure: "ABORT SIGNAL ONLY", engineSupport: "UNKNOWN", evidence: "AbortSignal is passed; backend termination is unverified" } as const),
+  Object.freeze({ name: "tool execution", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "toolChoice=none" } as const),
+  Object.freeze({ name: "checkpoint/state restoration", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "no capture/restore operation in candidate path" } as const),
+  Object.freeze({ name: "supplied-prefix continuation", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "no distinct prefix operation in candidate path" } as const),
+  Object.freeze({ name: "guidance-in-context continuation", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "no distinct guidance operation in candidate path" } as const),
+  Object.freeze({ name: "parallel generation", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "candidate branches run sequentially" } as const),
+  Object.freeze({ name: "cache sharing", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "no cache-sharing operation in candidate path" } as const),
+  Object.freeze({ name: "adapter loading", adapterExposure: "NOT EXPOSED", engineSupport: "UNKNOWN", evidence: "no trained-model adapter load in candidate path" } as const),
+] as const);
 
 type SessionState = "idle" | "running" | "sync_limited";
 type PairStatus = "pending" | "approved" | "expired" | "revoked";
@@ -120,6 +135,22 @@ interface CandidateRequest {
   branchCount: 1 | 2;
 }
 
+interface CandidateCapabilityTarget {
+  readonly origin: string;
+  readonly modelId: string;
+  readonly pairingId: string;
+  readonly sessionId: string;
+  readonly pairEpoch: string;
+  readonly adapterInterfaceRevision: number;
+}
+
+type CandidateCapabilityFact = Readonly<{
+  name: string;
+  adapterExposure: "EXPOSED" | "NOT EXPOSED" | "ABORT SIGNAL ONLY" | "UNKNOWN";
+  engineSupport: "SUPPORTED" | "UNSUPPORTED" | "UNKNOWN";
+  evidence: string;
+}>;
+
 interface PairSession {
   pairingId: string;
   bridgeId: string;
@@ -144,6 +175,28 @@ interface PairSession {
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   candidateSetGeneration: number;
   candidateSet: CandidateSetRun | null;
+  candidateTarget: CandidateCapabilityTarget | null;
+}
+
+export function formatCandidateCapabilityReport(pair: Pick<PairSession,
+  "pairingId" | "sessionId" | "pairEpoch" | "candidateTarget"> | null): string {
+  const target = pair?.candidateTarget;
+  const targetIsCurrent = !!pair && !!target && target.pairingId === pair.pairingId &&
+    target.sessionId === pair.sessionId && target.pairEpoch === pair.pairEpoch &&
+    target.adapterInterfaceRevision === CANDIDATE_ADAPTER_INTERFACE_REVISION;
+  const requestTarget = targetIsCurrent && target
+    ? `${JSON.stringify(target.origin)} model ${JSON.stringify(target.modelId)} (request target only)`
+    : "UNKNOWN (no current candidate request bound)";
+  const adapterExposure = CANDIDATE_CAPABILITY_FACTS.map((fact) => `${fact.name}=${fact.adapterExposure}`).join("; ");
+  const evidence = CANDIDATE_CAPABILITY_FACTS.map((fact) => `${fact.name}: ${fact.evidence}`).join("; ");
+  const engineSupport = `UNKNOWN for all ${CANDIDATE_CAPABILITY_FACTS.length} listed capabilities`;
+  return [
+    `Capability report format v${CAPABILITY_REPORT_FORMAT_REVISION}; adapter interface revision v${CANDIDATE_ADAPTER_INTERFACE_REVISION}; adapter source revision NOT EMBEDDED.`,
+    `Configured origin/model: ${requestTarget}. Actual endpoint/server/model identity: UNKNOWN; engine support is UNKNOWN without identity-bound evidence.`,
+    `Adapter exposure: ${adapterExposure}.`,
+    `Engine support: ${engineSupport}.`,
+    `Evidence scope: current candidate-adapter source only. ${evidence}.`,
+  ].join(" ");
 }
 
 class PairingError extends Error {
@@ -396,6 +449,7 @@ async function stopSpecificPair(pair: PairSession, reason: string, notifyServer:
   }
   pair.approved = false;
   pair.connected = false;
+  pair.candidateTarget = null;
   pair.queue = [];
   pair.queueBytes = 0;
   pair.needsSnapshot = false;
@@ -457,6 +511,7 @@ async function monitorPair(pair: PairSession, ctx: ExtensionContext): Promise<vo
         return;
       }
       if (status.status === "approved" && status.pairEpoch) {
+        if (pair.pairEpoch !== status.pairEpoch) pair.candidateTarget = null;
         pair.approved = true;
         pair.phase = "approved";
         pair.pairEpoch = status.pairEpoch;
@@ -528,6 +583,7 @@ async function pairSession(ctx: ExtensionContext): Promise<void> {
     heartbeatTimer: null,
     candidateSetGeneration: 0,
     candidateSet: null,
+    candidateTarget: null,
   };
   activePair = pair;
   try {
@@ -570,13 +626,17 @@ async function pairSession(ctx: ExtensionContext): Promise<void> {
 }
 
 function reportStatus(ctx: ExtensionContext): void {
+  let message: string;
+  let level: "info" | "warning" = "info";
   if (!activePair) {
-    ctx.ui.notify("Baobab pairing is disabled.", "info");
+    message = "Baobab pairing is disabled.";
   } else if (activePair.approved) {
-    ctx.ui.notify(activePair.connected ? "Baobab is connected to this Pi session." : "Baobab is disconnected. The next sync will replace the snapshot.", activePair.connected ? "info" : "warning");
+    message = activePair.connected ? "Baobab is connected to this Pi session." : "Baobab is disconnected. The next sync will replace the snapshot.";
+    if (!activePair.connected) level = "warning";
   } else {
-    ctx.ui.notify("Baobab pairing is waiting for the local code exchange.", "info");
+    message = "Baobab pairing is waiting for the local code exchange.";
   }
+  ctx.ui.notify(`${message}\n${formatCandidateCapabilityReport(activePair)}`, level);
 }
 
 function parseCandidateRequest(args: string): CandidateRequest {
@@ -1175,6 +1235,7 @@ async function startCandidate(pi: ExtensionAPI, rawArgs: string, ctx: ExtensionC
     ctx.ui.notify("A candidate set is already active for this Pi session.", "warning");
     return;
   }
+  pair.candidateTarget = null;
   let config: CandidateRequest;
   try {
     config = parseCandidateRequest(rawArgs);
@@ -1182,6 +1243,14 @@ async function startCandidate(pi: ExtensionAPI, rawArgs: string, ctx: ExtensionC
     ctx.ui.notify("Use /baobab candidate <local-server-url> <model-id> <output-tokens> [--branches 1|2].", "warning");
     return;
   }
+  pair.candidateTarget = Object.freeze({
+    origin: config.origin,
+    modelId: config.modelId,
+    pairingId: pair.pairingId,
+    sessionId: pair.sessionId,
+    pairEpoch: pair.pairEpoch!,
+    adapterInterfaceRevision: CANDIDATE_ADAPTER_INTERFACE_REVISION,
+  });
   if (ctx.modelRegistry.getProvider(CANDIDATE_PROVIDER_ID) || ctx.model?.provider === CANDIDATE_PROVIDER_ID) {
     ctx.ui.notify("The Baobab candidate provider is already in use. No provider was replaced.", "warning");
     return;
