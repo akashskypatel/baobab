@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link2, PlugZap, ShieldAlert, X } from 'lucide-react';
 import {
   cancelPiPairingCode,
@@ -15,6 +15,123 @@ import type { PiCandidateBranch, PiCandidateSet, PiSessionStreamEvent } from '..
 
 interface PiSessionPanelProps {
   onClose: () => void;
+}
+
+type LocalCandidateDraftMode = 'editing' | 'kept';
+
+interface LocalCandidateDraft {
+  pairingId: string;
+  bridgeId: string;
+  sessionId: string;
+  pairEpoch: string;
+  setId: string;
+  generation: number;
+  baseEntryId: string;
+  snapshotSequence: number;
+  branchId: string;
+  originalText: string;
+  draftText: string;
+  mode: LocalCandidateDraftMode;
+}
+
+type LocalCandidateDraftNotice = { kind: 'status' | 'alert'; text: string };
+type LocalCandidateDraftOpenDecision = 'start' | 'reopen-kept' | 'already-editing' | 'discard-current-first' | 'stale-draft' | 'stale-source' | 'empty-source' | 'oversize-source';
+type PiSessionStoreState = ReturnType<typeof usePiSessionStore.getState>;
+
+const MAX_LOCAL_CANDIDATE_DRAFT_BYTES = 64 * 1024;
+
+function localCandidateDraftUtf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+function localCandidateDraftMatchesCandidate(
+  draft: LocalCandidateDraft,
+  set: PiCandidateSet | null,
+  branch: PiCandidateBranch | undefined,
+): boolean {
+  return !!set && !!branch && !set.outputExpired && branch.state === 'completed' &&
+    set.pairingId === draft.pairingId && set.bridgeId === draft.bridgeId &&
+    set.sessionId === draft.sessionId && set.pairEpoch === draft.pairEpoch &&
+    set.setId === draft.setId && set.generation === draft.generation &&
+    set.baseEntryId === draft.baseEntryId && set.snapshotSequence === draft.snapshotSequence &&
+    branch.branchId === draft.branchId && branch.text === draft.originalText;
+}
+
+function localCandidateDraftMatchesStore(draft: LocalCandidateDraft, state: PiSessionStoreState): boolean {
+  const set = state.candidateSet;
+  const branch = set?.branches.find((item) => item.branchId === draft.branchId);
+  const snapshot = state.snapshot;
+  return !!snapshot && state.pairingId === draft.pairingId && state.bridgeId === draft.bridgeId &&
+    state.sessionId === draft.sessionId && state.pairEpoch === draft.pairEpoch &&
+    snapshot.pairingId === draft.pairingId && snapshot.bridgeId === draft.bridgeId &&
+    snapshot.sessionId === draft.sessionId && snapshot.pairEpoch === draft.pairEpoch &&
+    snapshot.state === 'idle' &&
+    snapshot.sequence === draft.snapshotSequence &&
+    snapshot.entries[snapshot.entries.length - 1]?.id === draft.baseEntryId &&
+    localCandidateDraftMatchesCandidate(draft, set, branch);
+}
+
+function localCandidateDraftForStoreTransition(
+  draft: LocalCandidateDraft | null,
+  state: PiSessionStoreState,
+): LocalCandidateDraft | null {
+  return draft && localCandidateDraftMatchesStore(draft, state) ? draft : null;
+}
+
+function localCandidateDraftSourceIsCurrent(
+  set: PiCandidateSet,
+  branch: PiCandidateBranch,
+  state: PiSessionStoreState,
+): boolean {
+  const currentSet = state.candidateSet;
+  const currentBranch = currentSet?.branches.find((item) => item.branchId === branch.branchId);
+  const snapshot = state.snapshot;
+  return !!currentSet && !!currentBranch && !!snapshot &&
+    currentSet.pairingId === set.pairingId && currentSet.bridgeId === set.bridgeId &&
+    currentSet.sessionId === set.sessionId && currentSet.pairEpoch === set.pairEpoch &&
+    currentSet.setId === set.setId && currentSet.generation === set.generation &&
+    currentSet.baseEntryId === set.baseEntryId && currentSet.snapshotSequence === set.snapshotSequence &&
+    !set.outputExpired && !currentSet.outputExpired && branch.state === 'completed' &&
+    currentBranch.state === 'completed' && currentBranch.text === branch.text &&
+    state.pairingId === set.pairingId && state.bridgeId === set.bridgeId &&
+    state.sessionId === set.sessionId && state.pairEpoch === set.pairEpoch &&
+    snapshot.pairingId === set.pairingId && snapshot.bridgeId === set.bridgeId &&
+    snapshot.sessionId === set.sessionId && snapshot.pairEpoch === set.pairEpoch &&
+    snapshot.state === 'idle' &&
+    snapshot.sequence === set.snapshotSequence &&
+    snapshot.entries[snapshot.entries.length - 1]?.id === set.baseEntryId;
+}
+
+function localCandidateDraftOpenDecision(
+  existing: LocalCandidateDraft | null,
+  set: PiCandidateSet,
+  branch: PiCandidateBranch,
+  state: PiSessionStoreState,
+): LocalCandidateDraftOpenDecision {
+  if (!localCandidateDraftSourceIsCurrent(set, branch, state)) return 'stale-source';
+  if (branch.text.length === 0) return 'empty-source';
+  if (localCandidateDraftUtf8Bytes(branch.text) > MAX_LOCAL_CANDIDATE_DRAFT_BYTES) return 'oversize-source';
+  if (!existing) return 'start';
+  if (!localCandidateDraftMatchesStore(existing, state)) return 'stale-draft';
+  if (localCandidateDraftMatchesCandidate(existing, set, branch)) {
+    return existing.mode === 'kept' ? 'reopen-kept' : 'already-editing';
+  }
+  return 'discard-current-first';
+}
+
+function localCandidateDraftTextIssue(draftText: string, originalText: string): 'oversize' | 'blank' | 'unchanged' | null {
+  if (localCandidateDraftUtf8Bytes(draftText) > MAX_LOCAL_CANDIDATE_DRAFT_BYTES) return 'oversize';
+  if (draftText.trim().length === 0) return 'blank';
+  if (draftText === originalText) return 'unchanged';
+  return null;
+}
+
+function sameLocalCandidateDraftSource(left: LocalCandidateDraft, right: LocalCandidateDraft): boolean {
+  return left.pairingId === right.pairingId && left.bridgeId === right.bridgeId &&
+    left.sessionId === right.sessionId && left.pairEpoch === right.pairEpoch &&
+    left.setId === right.setId && left.generation === right.generation &&
+    left.baseEntryId === right.baseEntryId && left.snapshotSequence === right.snapshotSequence &&
+    left.branchId === right.branchId && left.originalText === right.originalText;
 }
 
 function formatSessionId(value: string | null): string {
@@ -82,9 +199,17 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [candidateError, setCandidateError] = useState<string | null>(null);
+  const [localCandidateDraft, setLocalCandidateDraftState] = useState<LocalCandidateDraft | null>(null);
+  const [localCandidateDraftNotice, setLocalCandidateDraftNotice] = useState<LocalCandidateDraftNotice | null>(null);
   const [retryNumber, setRetryNumber] = useState(0);
+  const localCandidateDraftRef = useRef<LocalCandidateDraft | null>(null);
   const normalizedCode = pairingCode.trim().replace(/[-\s]/g, '').toUpperCase();
   const codeIsValid = /^[0-9A-F]{32}$/.test(normalizedCode);
+
+  const updateLocalCandidateDraft = (draft: LocalCandidateDraft | null) => {
+    localCandidateDraftRef.current = draft;
+    setLocalCandidateDraftState(draft);
+  };
 
   useEffect(() => {
     mounted.current = true;
@@ -94,6 +219,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
       claimController.current = null;
       streamController.current?.abort();
       heartbeatController.current?.abort();
+      localCandidateDraftRef.current = null;
       const current = usePiSessionStore.getState();
       if (current.capability && current.pairingId) {
         current.clearPairing('revoked', current.pairingId);
@@ -104,6 +230,25 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
         void cancelPiPairingCode(pendingCode).catch(() => undefined);
       }
       pairingCodeRef.current = '';
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const unsubscribe = usePiSessionStore.subscribe((state) => {
+      const draft = localCandidateDraftRef.current;
+      if (!draft) return;
+      const currentDraft = localCandidateDraftForStoreTransition(draft, state);
+      if (currentDraft === draft) return;
+      localCandidateDraftRef.current = currentDraft;
+      setLocalCandidateDraftState(currentDraft);
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'Draft cleared because its candidate identity or source text changed, the idle snapshot changed, or the output expired. The original remains unchanged.',
+      });
+    });
+    return () => {
+      unsubscribe();
+      localCandidateDraftRef.current = null;
     };
   }, []);
 
@@ -230,6 +375,8 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     if (!current.capability || !current.pairingId) return;
     const capability = current.capability;
     setCandidateError(null);
+    updateLocalCandidateDraft(null);
+    setLocalCandidateDraftNotice({ kind: 'status', text: 'Local draft cleared with pairing revocation. Original output was not modified.' });
     streamController.current?.abort();
     heartbeatController.current?.abort();
     clearPairing('revoked', current.pairingId);
@@ -270,56 +417,281 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     }
   };
 
-  const renderCandidateBranch = (set: PiCandidateSet, branch: PiCandidateBranch) => (
-    <article key={branch.branchId} className="rounded-md border border-[var(--color-border)] bg-[var(--color-card)] p-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] font-semibold text-[var(--color-text-secondary)]">Branch {branch.branchIndex + 1}</span>
-        <span className="text-[10px] text-[var(--color-text-muted)]">
-          {branch.cancelRequested ? 'Cancelling' : branch.state}
-        </span>
-      </div>
-      {branch.text && <div className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-[var(--color-bg-secondary)] p-2 text-xs leading-relaxed text-[var(--color-text)]">{branch.text}</div>}
-      {branch.state === 'queued' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Waiting for the active branch to stop or finish.</p>}
-      {branch.state === 'pending' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Checking the configured local model and context limit.</p>}
-      {branch.state === 'streaming' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Candidate text is streaming.</p>}
-      {branch.state === 'completed' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Branch complete. Review the model output before use.</p>}
-      {branch.state === 'cancelled' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">{branch.errorCode === 'set_timeout' ? 'The set deadline expired; this branch did not start or continue.' : 'Branch stopped. Partial text remains in memory until the set is cleared.'}</p>}
-      {branch.state === 'error' && <p role="alert" className="mt-2 text-[10px] text-[var(--color-warning)]">{candidateErrorText(branch.errorCode)}</p>}
-      {branch.state === 'completed' && !set.outputExpired && (
-        <div className="mt-2 flex flex-wrap items-center gap-2">
+  const handleOpenLocalCandidateDraft = (set: PiCandidateSet, branch: PiCandidateBranch) => {
+    const current = usePiSessionStore.getState();
+    const existing = localCandidateDraftRef.current;
+    const decision = localCandidateDraftOpenDecision(existing, set, branch, current);
+    if (decision === 'stale-source') {
+      if (existing && !localCandidateDraftMatchesStore(existing, current)) updateLocalCandidateDraft(null);
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'This candidate changed. The old draft was cleared; review the current output before starting another copy.',
+      });
+      return;
+    }
+    if (decision === 'empty-source') {
+      setLocalCandidateDraftNotice({ kind: 'alert', text: 'There is no candidate text to copy.' });
+      return;
+    }
+    if (decision === 'oversize-source') {
+      setLocalCandidateDraftNotice({ kind: 'alert', text: 'Candidate output exceeds 64 KiB UTF-8 and cannot be copied.' });
+      return;
+    }
+    if (decision === 'stale-draft') {
+      updateLocalCandidateDraft(null);
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'The previous draft was cleared because its source changed or expired. Choose Edit a copy again to start from the current output.',
+      });
+      return;
+    }
+    if (decision === 'discard-current-first') {
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'Discard the current local draft before copying a different branch.',
+      });
+      return;
+    }
+    if (decision === 'already-editing') {
+      setLocalCandidateDraftNotice({ kind: 'status', text: 'This branch already has an editing copy open.' });
+      return;
+    }
+    if (decision === 'reopen-kept') {
+      if (!existing) {
+        setLocalCandidateDraftNotice({ kind: 'alert', text: 'The draft state changed. Review the branch and start a new copy.' });
+        return;
+      }
+      updateLocalCandidateDraft({ ...existing, mode: 'editing' });
+      setLocalCandidateDraftNotice(null);
+      return;
+    }
+
+    const currentSet = current.candidateSet;
+    const currentBranch = currentSet?.branches.find((item) => item.branchId === branch.branchId);
+    if (!currentSet || !currentBranch || !localCandidateDraftSourceIsCurrent(set, branch, current)) {
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'This candidate changed before the copy could start. Review the current output and try again.',
+      });
+      return;
+    }
+    updateLocalCandidateDraft({
+      pairingId: currentSet.pairingId,
+      bridgeId: currentSet.bridgeId,
+      sessionId: currentSet.sessionId,
+      pairEpoch: currentSet.pairEpoch,
+      setId: currentSet.setId,
+      generation: currentSet.generation,
+      baseEntryId: currentSet.baseEntryId,
+      snapshotSequence: currentSet.snapshotSequence,
+      branchId: currentBranch.branchId,
+      originalText: currentBranch.text,
+      draftText: currentBranch.text,
+      mode: 'editing',
+    });
+    setLocalCandidateDraftNotice(null);
+  };
+
+  const handleChangeLocalCandidateDraft = (renderedDraft: LocalCandidateDraft, draftText: string) => {
+    const current = usePiSessionStore.getState();
+    const active = localCandidateDraftRef.current;
+    if (!active || !sameLocalCandidateDraftSource(active, renderedDraft) ||
+        !localCandidateDraftMatchesStore(active, current)) {
+      if (active && sameLocalCandidateDraftSource(active, renderedDraft)) updateLocalCandidateDraft(null);
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'The draft source changed or expired. The original remains unchanged and no text was sent.',
+      });
+      return;
+    }
+    if (active.mode !== 'editing') {
+      setLocalCandidateDraftNotice({ kind: 'status', text: 'This draft is kept. Choose Edit draft before changing it.' });
+      return;
+    }
+    if (localCandidateDraftUtf8Bytes(draftText) > MAX_LOCAL_CANDIDATE_DRAFT_BYTES) {
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'Draft exceeds 64 KiB UTF-8. That change was rejected; the last accepted draft and original are unchanged.',
+      });
+      return;
+    }
+    updateLocalCandidateDraft({ ...active, draftText, mode: 'editing' });
+    setLocalCandidateDraftNotice(null);
+  };
+
+  const handleKeepLocalCandidateDraft = (renderedDraft: LocalCandidateDraft) => {
+    const current = usePiSessionStore.getState();
+    const active = localCandidateDraftRef.current;
+    if (!active || !sameLocalCandidateDraftSource(active, renderedDraft) ||
+        !localCandidateDraftMatchesStore(active, current)) {
+      if (active && sameLocalCandidateDraftSource(active, renderedDraft)) updateLocalCandidateDraft(null);
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'The draft source changed or expired. The original remains unchanged and the draft was cleared.',
+      });
+      return;
+    }
+    if (active.mode !== 'editing') {
+      setLocalCandidateDraftNotice({ kind: 'status', text: 'This draft is already kept in this panel.' });
+      return;
+    }
+    const issue = localCandidateDraftTextIssue(active.draftText, active.originalText);
+    if (issue === 'oversize') {
+      setLocalCandidateDraftNotice({ kind: 'alert', text: 'Draft exceeds 64 KiB UTF-8; reduce it before keeping.' });
+      return;
+    }
+    if (issue === 'blank') {
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'A blank draft cannot be kept. Add non-whitespace text or discard it; no text is trimmed or normalized.',
+      });
+      return;
+    }
+    if (issue === 'unchanged') {
+      setLocalCandidateDraftNotice({ kind: 'status', text: 'No changes to keep. The original remains unchanged.' });
+      return;
+    }
+    updateLocalCandidateDraft({ ...active, mode: 'kept' });
+    setLocalCandidateDraftNotice({
+      kind: 'status',
+      text: 'Kept in this panel only. No model request, API write, or Pi session update occurred.',
+    });
+  };
+
+  const handleDiscardLocalCandidateDraft = (renderedDraft: LocalCandidateDraft) => {
+    const active = localCandidateDraftRef.current;
+    if (!active || !sameLocalCandidateDraftSource(active, renderedDraft)) return;
+    if (!localCandidateDraftMatchesStore(active, usePiSessionStore.getState())) {
+      updateLocalCandidateDraft(null);
+      setLocalCandidateDraftNotice({
+        kind: 'alert',
+        text: 'The candidate source changed or expired. The draft was cleared and the original remains unchanged.',
+      });
+      return;
+    }
+    updateLocalCandidateDraft(null);
+    setLocalCandidateDraftNotice({ kind: 'status', text: 'Draft discarded. The original candidate output remains unchanged.' });
+  };
+
+  const renderCandidateBranch = (set: PiCandidateSet, branch: PiCandidateBranch) => {
+    const current = usePiSessionStore.getState();
+    const draftMatchesBranch = localCandidateDraft &&
+      localCandidateDraftMatchesCandidate(localCandidateDraft, set, branch) &&
+      localCandidateDraftMatchesStore(localCandidateDraft, current)
+      ? localCandidateDraft
+      : null;
+    const hasDraftForAnotherBranch = !!localCandidateDraft && !draftMatchesBranch &&
+      localCandidateDraftMatchesStore(localCandidateDraft, current);
+    const draftTextIssue = draftMatchesBranch?.mode === 'editing'
+      ? localCandidateDraftTextIssue(draftMatchesBranch.draftText, draftMatchesBranch.originalText)
+      : null;
+    const draftTextIssueMessage = draftTextIssue === 'oversize'
+      ? 'Draft exceeds the 64 KiB UTF-8 limit.'
+      : draftTextIssue === 'blank'
+        ? 'A blank draft cannot be kept. Add non-whitespace text or discard it.'
+        : draftTextIssue === 'unchanged'
+          ? 'No changes to keep. The original remains unchanged.'
+          : null;
+    const draftBytes = draftMatchesBranch?.mode === 'editing'
+      ? localCandidateDraftUtf8Bytes(draftMatchesBranch.draftText)
+      : 0;
+    const draftId = `pi-candidate-draft-${set.generation}-${branch.branchIndex}`;
+    return (
+      <article key={branch.branchId} className="rounded-md border border-[var(--color-border)] bg-[var(--color-card)] p-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10px] font-semibold text-[var(--color-text-secondary)]">Branch {branch.branchIndex + 1}</span>
           <span className="text-[10px] text-[var(--color-text-muted)]">
-            {set.reviewFocusBranchId === branch.branchId ? 'Focused for review' : 'Not focused'}
-            {set.rejectedBranchIds.includes(branch.branchId) ? ' · Rejected' : ''}
+            {branch.cancelRequested ? 'Cancelling' : branch.state}
           </span>
-          <button type="button" onClick={() => handleFocusCandidateBranch(set.setId, set.generation, branch.branchId)}
-            aria-label={`${set.reviewFocusBranchId === branch.branchId ? 'Focused' : 'Focus'} Branch ${branch.branchIndex + 1} for review`}
-            aria-pressed={set.reviewFocusBranchId === branch.branchId}
-            className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
-            {set.reviewFocusBranchId === branch.branchId ? 'Focused' : 'Focus for review'}
-          </button>
-          <button type="button" onClick={() => handleRejectCandidateBranch(set.setId, set.generation, branch.branchId, !set.rejectedBranchIds.includes(branch.branchId))}
-            aria-label={`${set.rejectedBranchIds.includes(branch.branchId) ? 'Undo rejection for' : 'Reject'} Branch ${branch.branchIndex + 1}`}
-            aria-pressed={set.rejectedBranchIds.includes(branch.branchId)}
-            className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
-            {set.rejectedBranchIds.includes(branch.branchId) ? 'Undo rejection' : 'Reject'}
-          </button>
-          <p className="w-full text-[10px] text-[var(--color-text-muted)]">Review focus and rejection do not change generation status, output text, or the Pi session.</p>
         </div>
-      )}
-      {!set.stopRequested && !branch.cancelRequested && ['queued', 'pending', 'streaming'].includes(branch.state) && (
-        <button type="button" onClick={() => void handleCancelBranch(branch.branchId)}
-          className="mt-2 rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
-          Cancel branch {branch.branchIndex + 1}
-        </button>
-      )}
-    </article>
-  );
+        {branch.text && <div className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-[var(--color-bg-secondary)] p-2 text-xs leading-relaxed text-[var(--color-text)]">{branch.text}</div>}
+        {branch.state === 'queued' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Waiting for the active branch to stop or finish.</p>}
+        {branch.state === 'pending' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Checking the configured local model and context limit.</p>}
+        {branch.state === 'streaming' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Candidate text is streaming.</p>}
+        {branch.state === 'completed' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Branch complete. Review the model output before use.</p>}
+        {branch.state === 'cancelled' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">{branch.errorCode === 'set_timeout' ? 'The set deadline expired; this branch did not start or continue.' : 'Branch stopped. Partial text remains in memory until the set is cleared.'}</p>}
+        {branch.state === 'error' && <p role="alert" className="mt-2 text-[10px] text-[var(--color-warning)]">{candidateErrorText(branch.errorCode)}</p>}
+        {branch.state === 'completed' && !set.outputExpired && (
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <span className="text-[10px] text-[var(--color-text-muted)]">
+              {set.reviewFocusBranchId === branch.branchId ? 'Focused for review' : 'Not focused'}
+              {set.rejectedBranchIds.includes(branch.branchId) ? ' · Rejected' : ''}
+            </span>
+            <button type="button" onClick={() => handleFocusCandidateBranch(set.setId, set.generation, branch.branchId)}
+              aria-label={`${set.reviewFocusBranchId === branch.branchId ? 'Focused' : 'Focus'} Branch ${branch.branchIndex + 1} for review`}
+              aria-pressed={set.reviewFocusBranchId === branch.branchId}
+              className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
+              {set.reviewFocusBranchId === branch.branchId ? 'Focused' : 'Focus for review'}
+            </button>
+            <button type="button" onClick={() => handleRejectCandidateBranch(set.setId, set.generation, branch.branchId, !set.rejectedBranchIds.includes(branch.branchId))}
+              aria-label={`${set.rejectedBranchIds.includes(branch.branchId) ? 'Undo rejection for' : 'Reject'} Branch ${branch.branchIndex + 1}`}
+              aria-pressed={set.rejectedBranchIds.includes(branch.branchId)}
+              className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
+              {set.rejectedBranchIds.includes(branch.branchId) ? 'Undo rejection' : 'Reject'}
+            </button>
+            <p className="w-full text-[10px] text-[var(--color-text-muted)]">Review focus and rejection do not change generation status, output text, or the Pi session.</p>
+            {draftMatchesBranch ? (
+              <div className="w-full rounded-md border border-[var(--color-border)] bg-[var(--color-bg-secondary)] p-2" aria-label={`Local draft for Branch ${branch.branchIndex + 1}`}>
+                <div className="text-[10px] font-semibold text-[var(--color-text-secondary)]">Local draft copy</div>
+                <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">The original output above is read only. This copy stays in this panel and is not sent to a model or Pi. It clears if the source changes, output expires, pairing is revoked, or this panel closes.</p>
+                {draftMatchesBranch.mode === 'editing' ? (
+                  <>
+                    <label htmlFor={draftId} className="mt-2 block text-[10px] font-semibold text-[var(--color-text-secondary)]">Draft copy for Branch {branch.branchIndex + 1}</label>
+                    <textarea id={draftId} aria-describedby={draftTextIssue ? `${draftId}-limit ${draftId}-issue` : `${draftId}-limit`} value={draftMatchesBranch.draftText}
+                      onChange={(event) => handleChangeLocalCandidateDraft(draftMatchesBranch, event.currentTarget.value)}
+                      className="mt-1 min-h-28 w-full resize-y rounded-md border border-[var(--color-border)] bg-[var(--color-card)] px-2 py-1.5 text-xs leading-relaxed text-[var(--color-text)] outline-none focus:ring-2 focus:ring-[var(--color-accent)]" />
+                    <p id={`${draftId}-limit`} className="mt-1 text-[10px] text-[var(--color-text-muted)]">{draftBytes} / 65,536 UTF-8 bytes. Empty or unchanged text cannot be kept; text is not trimmed or normalized.</p>
+                    {draftTextIssueMessage && <p id={`${draftId}-issue`} role="status" aria-live="polite" className="mt-1 text-[10px] text-[var(--color-text-secondary)]">{draftTextIssueMessage}</p>}
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <button type="button" onClick={() => handleKeepLocalCandidateDraft(draftMatchesBranch)} disabled={draftTextIssue !== null}
+                        className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] disabled:cursor-not-allowed disabled:opacity-50">Keep in panel</button>
+                      <button type="button" onClick={() => handleDiscardLocalCandidateDraft(draftMatchesBranch)}
+                        className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)]">Discard draft</button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="mt-2 max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-[var(--color-card)] p-2 text-xs leading-relaxed text-[var(--color-text)]" aria-label={`Kept local draft for Branch ${branch.branchIndex + 1}`}>{draftMatchesBranch.draftText}</div>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <button type="button" onClick={() => handleOpenLocalCandidateDraft(set, branch)}
+                        className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)]">Edit draft</button>
+                      <button type="button" onClick={() => handleDiscardLocalCandidateDraft(draftMatchesBranch)}
+                        className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)]">Discard draft</button>
+                    </div>
+                    <p role="status" className="mt-1 text-[10px] text-[var(--color-text-muted)]">Kept in this panel only; it clears on source change or expiry, pairing revoke, or panel close. No model request, API write, or Pi session update occurred.</p>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="w-full">
+                <button type="button" disabled={hasDraftForAnotherBranch} onClick={() => handleOpenLocalCandidateDraft(set, branch)}
+                  aria-label={hasDraftForAnotherBranch ? `Discard the current draft before editing Branch ${branch.branchIndex + 1}` : `Edit a copy of Branch ${branch.branchIndex + 1}`}
+                  className="rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)] disabled:cursor-not-allowed disabled:opacity-50">
+                  {hasDraftForAnotherBranch ? 'Discard current draft first' : 'Edit a copy'}
+                </button>
+                {hasDraftForAnotherBranch && <p className="mt-1 text-[10px] text-[var(--color-text-muted)]">One draft slot is available. Discard its copy before editing another branch.</p>}
+              </div>
+            )}
+          </div>
+        )}
+        {!set.stopRequested && !branch.cancelRequested && ['queued', 'pending', 'streaming'].includes(branch.state) && (
+          <button type="button" onClick={() => void handleCancelBranch(branch.branchId)}
+            className="mt-2 rounded-md border border-[var(--color-border)] px-2 py-1 text-[10px] font-semibold text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-secondary)]">
+            Cancel branch {branch.branchIndex + 1}
+          </button>
+        )}
+      </article>
+    );
+  };
 
   const handleClose = () => {
     claimController.current?.abort();
     claimController.current = null;
     if (codeIsValid) void cancelPiPairingCode(normalizedCode).catch(() => undefined);
     pairingCodeRef.current = '';
+    localCandidateDraftRef.current = null;
+    setLocalCandidateDraftState(null);
+    setLocalCandidateDraftNotice(null);
     streamController.current?.abort();
     heartbeatController.current?.abort();
     const current = usePiSessionStore.getState();
@@ -465,6 +837,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
                 </>
               )}
               {candidateError && <p role="alert" className="mt-2 text-[10px] text-[var(--color-warning)]">{candidateError}</p>}
+              {localCandidateDraftNotice && <p role={localCandidateDraftNotice.kind} aria-live={localCandidateDraftNotice.kind === 'alert' ? 'assertive' : 'polite'} className="mt-2 text-[10px] text-[var(--color-text-secondary)]">{localCandidateDraftNotice.text}</p>}
             </section>
 
             {!snapshot ? (
