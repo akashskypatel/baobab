@@ -49,10 +49,19 @@ export interface ScopeProjectionRequest {
   grant: CallerValidatedGrant;
   expectedConsentVersion: string;
   requestedClasses: readonly ContextClass[];
-  accessScope: "public-session-projection-v2";
+  accessScope: "public-session-projection-and-configured-tools-v3";
   sourceSequenceKind: "extension-local-capture-ordinal";
   nowMs: number;
   projection: unknown;
+  toolInventory: { configuredTools: unknown; activeNames: unknown };
+}
+
+export interface ScopeProjectionToolDefinition {
+  name: string;
+  description: string;
+  exposure: ToolExposure;
+  parameters: JsonValue;
+  promptGuidelines: string[];
 }
 
 export type ContextEnvelopeResult =
@@ -85,12 +94,12 @@ export type ScopeProjectionResult =
   | { status: "not-authorized"; reason: "missing-grant" | "revoked" | "expired" | "scope-mismatch" }
   | { status: "stale"; reason: "binding-mismatch" }
   | { status: "incomplete"; reason: "unknown-applicability" | "unsupported-applicable-content" | "invalid-payload" | "limit-exceeded" }
-  | { status: "scope-projection-serialized"; json: string; byteLength: number; projectionEntryCount: number; projectedMessageCount: number; contentBlockCount: number; scopeCoverage: "normalized-public-message-projection"; sourceSequenceKind: "extension-local-capture-ordinal"; applicableContextCoverage: "unknown"; targetGenerationReadiness: "not-established-by-codec" };
+  | { status: "scope-projection-serialized"; json: string; byteLength: number; projectionEntryCount: number; projectedMessageCount: number; contentBlockCount: number; activeToolDefinitionCount: number; scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory"; toolInventoryCoverage: "normalized-active-definitions-from-full-configured-inventory"; sourceSequenceKind: "extension-local-capture-ordinal"; applicableContextCoverage: "unknown"; providerToolDeclarationsCoverage: "unknown"; targetGenerationReadiness: "not-established-by-codec" };
 
 export const CONTEXT_ENVELOPE_VERSION = 1;
 export const CONTEXT_ENVELOPE_LIMITS = Object.freeze({ maxBytes: 512 * 1024, maxRecords: 200, maxDepth: 16, maxNodes: 4096 });
-export const SCOPE_PROJECTION_CONSENT_VERSION = "session-projection-capture-v2";
-export const SCOPE_PROJECTION_ACCESS_SCOPE = "public-session-projection-v2";
+export const SCOPE_PROJECTION_CONSENT_VERSION = "session-projection-and-configured-tools-v3";
+export const SCOPE_PROJECTION_ACCESS_SCOPE = "public-session-projection-and-configured-tools-v3";
 export const SCOPE_PROJECTION_DESTINATION_ID = "baobab-context-envelope-memory";
 
 type PlainRecord = Record<string, unknown>;
@@ -102,6 +111,45 @@ function isPlainRecord(value: unknown): value is PlainRecord {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+function ownArrayLength(value: unknown): number | null {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) return null;
+  const descriptor = Object.getOwnPropertyDescriptor(value, "length");
+  if (!descriptor || !("value" in descriptor) || !Number.isSafeInteger(descriptor.value) || descriptor.value < 0 ||
+      descriptor.value > CONTEXT_ENVELOPE_LIMITS.maxRecords || Reflect.ownKeys(value).length !== descriptor.value + 1) return null;
+  return descriptor.value;
+}
+
+function normalizeToolSchemaData(value: unknown, budget: JsonBudget, depth: number): JsonValue {
+  if (depth > CONTEXT_ENVELOPE_LIMITS.maxDepth) throw new RangeError("limit");
+  if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number") {
+    return safeJson(value, depth, budget);
+  }
+  const arrayLength = ownArrayLength(value);
+  if (arrayLength !== null) {
+    budget.nodes++;
+    if (budget.nodes > CONTEXT_ENVELOPE_LIMITS.maxNodes) throw new RangeError("limit");
+    const array: JsonValue[] = [];
+    for (let index = 0; index < arrayLength; index++) {
+      const descriptor = Object.getOwnPropertyDescriptor(value as unknown[], String(index));
+      if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) throw new TypeError("invalid");
+      array.push(normalizeToolSchemaData(descriptor.value, budget, depth + 1));
+    }
+    return array;
+  }
+  if (!isPlainRecord(value)) throw new TypeError("invalid");
+  budget.nodes++;
+  if (budget.nodes > CONTEXT_ENVELOPE_LIMITS.maxNodes) throw new RangeError("limit");
+  const record: Record<string, JsonValue> = Object.create(null) as Record<string, JsonValue>;
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string") throw new TypeError("invalid");
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !descriptor.enumerable || !("value" in descriptor) ||
+        /^(?:api[-_]?key|authorization|auth|credential|credentials|access[-_]?token|refresh[-_]?token|bridge[-_]?token|pair(?:ing)?[-_]?code|capability(?:[-_]?token)?|client[-_]?secret|private[-_]?key|bearer|password|secret)$/i.test(key)) throw new TypeError("invalid");
+    record[boundedString(key, budget)] = normalizeToolSchemaData(descriptor.value, budget, depth + 1);
+  }
+  return record;
 }
 
 function dataValue(record: PlainRecord, key: string): unknown {
@@ -149,6 +197,14 @@ const contextClasses: readonly ContextClass[] = Object.freeze<ContextClass[]>([
 ]);
 export const CONTEXT_CLASSES: readonly ContextClass[] = contextClasses;
 const toolExposures: readonly ToolExposure[] = ["direct", "model-only", "codemode", "deferred", "hidden"];
+const typeBoxSchemaKinds = new Set(["Object", "String", "Number", "Boolean", "Integer", "Array", "Tuple", "Union", "Intersect", "Literal", "Record", "Ref", "This", "Cyclic", "Null", "Any", "Unknown", "Never"]);
+const toolSchemaTypes = new Set(["object", "array", "string", "number", "integer", "boolean", "null"]);
+const toolSchemaKeywords = new Set([
+  "$schema", "$id", "$ref", "$anchor", "$defs", "definitions", "$comment", "title", "description", "default", "deprecated", "readOnly", "writeOnly", "examples", "type", "enum", "const", "multipleOf", "maximum", "exclusiveMaximum", "minimum", "exclusiveMinimum", "maxLength", "minLength", "pattern", "format", "contentEncoding", "contentMediaType", "contentSchema", "maxItems", "minItems", "uniqueItems", "maxContains", "minContains", "items", "prefixItems", "contains", "maxProperties", "minProperties", "required", "properties", "patternProperties", "additionalProperties", "unevaluatedItems", "unevaluatedProperties", "propertyNames", "dependentRequired", "dependentSchemas", "if", "then", "else", "allOf", "anyOf", "oneOf", "not", "nullable"
+]);
+const toolSchemaMapKeywords = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
+const toolSchemaListKeywords = new Set(["prefixItems", "allOf", "anyOf", "oneOf"]);
+const toolSchemaSingleKeywords = new Set(["items", "contains", "not", "if", "then", "else", "additionalProperties", "unevaluatedItems", "unevaluatedProperties", "propertyNames", "contentSchema"]);
 
 function classList(value: unknown): ContextClass[] | null {
   if (!Array.isArray(value) || value.length > contextClasses.length || Object.getPrototypeOf(value) !== Array.prototype) return null;
@@ -404,6 +460,63 @@ function normalizeProjectionContent(value: unknown, budget: JsonBudget): ScopePr
   return blocks;
 }
 
+function normalizeToolSchema(value: unknown, budget: JsonBudget, depth = 0, mode: "schema" | "schema-map" | "schema-list" = "schema"): JsonValue {
+  if (depth > CONTEXT_ENVELOPE_LIMITS.maxDepth) throw new RangeError("limit");
+  if (mode === "schema-list") {
+    const listLength = ownArrayLength(value);
+    if (listLength === null) throw new TypeError("invalid");
+    budget.nodes++;
+    if (budget.nodes > CONTEXT_ENVELOPE_LIMITS.maxNodes) throw new RangeError("limit");
+    const result: JsonValue[] = [];
+    for (let index = 0; index < listLength; index++) {
+      const descriptor = Object.getOwnPropertyDescriptor(value as unknown[], String(index));
+      if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) throw new TypeError("invalid");
+      result.push(normalizeToolSchema(descriptor.value, budget, depth + 1));
+    }
+    return result;
+  }
+  if (!isPlainRecord(value)) throw new TypeError("invalid");
+  budget.nodes++;
+  if (budget.nodes > CONTEXT_ENVELOPE_LIMITS.maxNodes) throw new RangeError("limit");
+  const result: Record<string, JsonValue> = Object.create(null) as Record<string, JsonValue>;
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "string") throw new TypeError("invalid");
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !("value" in descriptor)) throw new TypeError("invalid");
+    if (mode === "schema-map") {
+      if (!descriptor.enumerable || /^(?:api[-_]?key|authorization|auth|credential|credentials|access[-_]?token|refresh[-_]?token|bridge[-_]?token|pair(?:ing)?[-_]?code|capability(?:[-_]?token)?|client[-_]?secret|private[-_]?key|bearer|password|secret)$/i.test(key)) throw new TypeError("invalid");
+      result[boundedString(key, budget)] = normalizeToolSchema(descriptor.value, budget, depth + 1);
+      continue;
+    }
+    if (key === "~kind") {
+      if (descriptor.enumerable || typeof descriptor.value !== "string" || !typeBoxSchemaKinds.has(descriptor.value)) throw new TypeError("invalid");
+      continue;
+    }
+    if (key === "~optional" || key === "~readonly") {
+      if (descriptor.enumerable || descriptor.value !== true) throw new TypeError("invalid");
+      continue;
+    }
+    if (!descriptor.enumerable) throw new TypeError("invalid");
+    if (!toolSchemaKeywords.has(key)) throw new TypeError("invalid");
+    if (key === "type") {
+      const normalizedType = normalizeToolSchemaData(descriptor.value, budget, depth + 1);
+      const typeCount = Array.isArray(normalizedType) ? normalizedType.length : 1;
+      if (typeCount === 0) throw new TypeError("invalid");
+      for (let index = 0; index < typeCount; index++) {
+        const type = Array.isArray(normalizedType) ? normalizedType[index] : normalizedType;
+        if (typeof type !== "string" || !toolSchemaTypes.has(type)) throw new TypeError("invalid");
+      }
+      result[boundedString(key, budget)] = normalizedType;
+      continue;
+    }
+    if (toolSchemaMapKeywords.has(key)) result[boundedString(key, budget)] = normalizeToolSchema(descriptor.value, budget, depth + 1, "schema-map");
+    else if (toolSchemaListKeywords.has(key)) result[boundedString(key, budget)] = normalizeToolSchema(descriptor.value, budget, depth + 1, "schema-list");
+    else if (toolSchemaSingleKeywords.has(key) && typeof descriptor.value !== "boolean") result[boundedString(key, budget)] = normalizeToolSchema(descriptor.value, budget, depth + 1);
+    else result[boundedString(key, budget)] = normalizeToolSchemaData(descriptor.value, budget, depth + 1);
+  }
+  return result;
+}
+
 function projectionRole(value: unknown): value is ProjectionRole {
   return value === "system" || value === "user" || value === "assistant" || value === "toolResult" ||
     value === "branchSummary" || value === "compactionSummary";
@@ -458,8 +571,67 @@ function normalizeProjectedMessage(
   return { sourceEntryId, sourceEntryType, projectionEntryIndex, projectedMessageIndex, role, content };
 }
 
+function normalizeActiveToolInventory(value: unknown, budget: JsonBudget): ScopeProjectionToolDefinition[] {
+  if (!isPlainRecord(value) || !hasOnlyKeys(value, ["configuredTools", "activeNames"])) throw new TypeError("invalid");
+  const configuredTools = dataValue(value, "configuredTools");
+  const activeNames = dataValue(value, "activeNames");
+  const validArray = (items: unknown): items is unknown[] => Array.isArray(items) &&
+    Object.getPrototypeOf(items) === Array.prototype && Reflect.ownKeys(items).length === items.length + 1 &&
+    items.length <= CONTEXT_ENVELOPE_LIMITS.maxRecords;
+  if (!validArray(configuredTools) || !validArray(activeNames)) throw new TypeError("invalid");
+
+  const configuredByName = new Map<string, PlainRecord>();
+  for (let i = 0; i < configuredTools.length; i++) {
+    const itemDescriptor = Object.getOwnPropertyDescriptor(configuredTools, String(i));
+    if (!itemDescriptor || !itemDescriptor.enumerable || !("value" in itemDescriptor) || !isPlainRecord(itemDescriptor.value)) throw new TypeError("invalid");
+    const name = dataValue(itemDescriptor.value, "name");
+    if (!nonEmptyString(name) || configuredByName.has(name)) throw new TypeError("invalid");
+    budget.nodes++;
+    if (budget.nodes > CONTEXT_ENVELOPE_LIMITS.maxNodes) throw new RangeError("limit");
+    configuredByName.set(boundedString(name, budget), itemDescriptor.value);
+  }
+
+  const definitions: ScopeProjectionToolDefinition[] = [];
+  const activeSeen = new Set<string>();
+  for (let i = 0; i < activeNames.length; i++) {
+    const nameDescriptor = Object.getOwnPropertyDescriptor(activeNames, String(i));
+    if (!nameDescriptor || !nameDescriptor.enumerable || !("value" in nameDescriptor) || !nonEmptyString(nameDescriptor.value)) throw new TypeError("invalid");
+    const name = nameDescriptor.value;
+    if (activeSeen.has(name)) throw new TypeError("invalid");
+    activeSeen.add(name);
+    const definition = configuredByName.get(name);
+    if (!definition) throw new TypeError("invalid");
+    const description = dataValue(definition, "description");
+    const exposure = dataValue(definition, "exposure");
+    const parameters = dataValue(definition, "parameters");
+    const guidelinesDescriptor = Object.getOwnPropertyDescriptor(definition, "promptGuidelines");
+    if (guidelinesDescriptor && (!guidelinesDescriptor.enumerable || !("value" in guidelinesDescriptor))) throw new TypeError("invalid");
+    const rawGuidelines = guidelinesDescriptor?.value;
+    if (typeof description !== "string" || typeof exposure !== "string" || !toolExposures.includes(exposure as ToolExposure) || exposure === "hidden" ||
+        !isPlainRecord(parameters) || (rawGuidelines !== undefined && !validArray(rawGuidelines))) throw new TypeError("invalid");
+    const safeParameters = normalizeToolSchema(parameters, budget);
+    if (safeParameters === null || Array.isArray(safeParameters) || typeof safeParameters !== "object") throw new TypeError("invalid");
+    const promptGuidelines: string[] = [];
+    if (rawGuidelines !== undefined) {
+      for (let guidelineIndex = 0; guidelineIndex < rawGuidelines.length; guidelineIndex++) {
+        const guidelineDescriptor = Object.getOwnPropertyDescriptor(rawGuidelines, String(guidelineIndex));
+        if (!guidelineDescriptor || !guidelineDescriptor.enumerable || !("value" in guidelineDescriptor) || typeof guidelineDescriptor.value !== "string") throw new TypeError("invalid");
+        promptGuidelines.push(boundedString(guidelineDescriptor.value, budget));
+      }
+    }
+    definitions.push({
+      name: boundedString(name, budget),
+      description: boundedString(description, budget),
+      exposure: exposure as ToolExposure,
+      parameters: safeParameters,
+      promptGuidelines,
+    });
+  }
+  return definitions;
+}
+
 export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProjectionRequest): ScopeProjectionResult {
-  if (!isPlainRecord(input) || !hasOnlyKeys(input, ["currentBinding", "grant", "expectedConsentVersion", "requestedClasses", "accessScope", "sourceSequenceKind", "nowMs", "projection"])) {
+  if (!isPlainRecord(input) || !hasOnlyKeys(input, ["currentBinding", "grant", "expectedConsentVersion", "requestedClasses", "accessScope", "sourceSequenceKind", "nowMs", "projection", "toolInventory"])) {
     return { status: "not-authorized", reason: "missing-grant" };
   }
   const current = dataValue(input, "currentBinding");
@@ -495,7 +667,9 @@ export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProj
   }
 
   try {
+    const budget: JsonBudget = { nodes: 0, stringBytes: 0 };
     const projection = dataValue(input, "projection");
+    const toolDefinitions = normalizeActiveToolInventory(dataValue(input, "toolInventory"), budget);
     if (!isPlainRecord(projection)) return { status: "incomplete", reason: "invalid-payload" };
     const rawEntries = dataValue(projection, "entries");
     const rawProjectionMessages = dataValue(projection, "messages");
@@ -509,7 +683,6 @@ export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProj
       return { status: "incomplete", reason: "limit-exceeded" };
     }
 
-    const budget: JsonBudget = { nodes: 0, stringBytes: 0 };
     const messages: ScopeProjectionMessage[] = [];
     const sourceIds = new Set<string>();
     const pendingCalls = new Map<string, string>();
@@ -556,6 +729,7 @@ export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProj
       }
     }
     if (pendingCalls.size > 0 || projectedMessageCount !== rawProjectionMessages.length) throw new TypeError("invalid");
+    if (rawEntries.length + projectedMessageCount + toolDefinitions.length > CONTEXT_ENVELOPE_LIMITS.maxRecords) return { status: "incomplete", reason: "limit-exceeded" };
 
     let sessionModel: { provider: string; modelId: string } | null = null;
     if (rawModel !== null) {
@@ -567,23 +741,26 @@ export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProj
     }
     const projectionEnvelope = {
       kind: "scope-projection",
-      version: 1,
+      version: 2,
       consentVersion: checked.consentVersion,
       accessScope: SCOPE_PROJECTION_ACCESS_SCOPE,
       destinationId: currentSnapshot.destinationId,
       binding: currentSnapshot,
       sourceSequenceKind: "extension-local-capture-ordinal",
-      scopeCoverage: "normalized-public-message-projection",
+      scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory",
+      toolInventoryCoverage: "normalized-active-definitions-from-full-configured-inventory",
       applicableContextCoverage: "unknown",
+      providerToolDeclarationsCoverage: "unknown",
       targetGenerationReadiness: "not-established-by-codec",
       sessionProjectionMetadata: { thinkingLevel: boundedString(rawThinkingLevel, budget), selectedSessionModel: sessionModel },
       messages,
+      activeToolDefinitions: toolDefinitions,
     };
     const json = JSON.stringify(projectionEnvelope);
     const byteLength = utf8.encode(json).byteLength;
     if (byteLength > CONTEXT_ENVELOPE_LIMITS.maxBytes) return { status: "incomplete", reason: "limit-exceeded" };
     return { status: "scope-projection-serialized", json, byteLength, projectionEntryCount: rawEntries.length,
-      projectedMessageCount, contentBlockCount, scopeCoverage: "normalized-public-message-projection", sourceSequenceKind: "extension-local-capture-ordinal", applicableContextCoverage: "unknown",
+      projectedMessageCount, contentBlockCount, activeToolDefinitionCount: toolDefinitions.length, scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory", toolInventoryCoverage: "normalized-active-definitions-from-full-configured-inventory", sourceSequenceKind: "extension-local-capture-ordinal", applicableContextCoverage: "unknown", providerToolDeclarationsCoverage: "unknown",
       targetGenerationReadiness: "not-established-by-codec" };
   } catch (error) {
     return { status: "incomplete", reason: error instanceof RangeError ? "limit-exceeded" : "invalid-payload" };
