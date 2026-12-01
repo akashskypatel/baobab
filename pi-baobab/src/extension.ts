@@ -714,8 +714,8 @@ async function captureScopeProjection(pi: ExtensionAPI, ctx: ExtensionContext): 
   let result: ScopeProjectionResult | null = null;
   try {
     const confirmed = await ctx.ui.confirm(
-      "Allow one-time access to the public Pi projection and configured tool inventory?",
-      "After you confirm, Baobab will read the entire public session projection returned by Pi's read-only projection API. It may include user/assistant messages, tool calls and results, context edits, compaction summaries, system messages stored in compaction entries, custom blocks, and multimodal blocks. Baobab will also call Pi's getAllTools() API. Pi materializes every configured tool definition and source metadata there, including inactive, hidden, deferred, and codemode tools. Baobab reads each configured tool name to join that inventory with the active names from getActiveTools(), then retains only normalized active definitions: name, description, exposure, parameter schema, and prompt guidelines. Source metadata and inactive definition fields are not copied into the result. Tool descriptions, schemas, and guidelines may contain secrets; recognized credential-shaped JSON keys are refused, but arbitrary text is not scanned. The projection and selected definitions stay in extension memory for this command and are discarded after fixed counts/status. No model request, network transmission, tool execution, persistence, or Pi writeback occurs. This inventory is not proof of provider-final tool declarations, complete applicable context, or generation readiness. Unsupported or inconsistent metadata discards the entire capture. Consent is one-use and the projection and tool inventory are read after confirmation.",
+      "Allow one-time access to the public Pi projection, configured tools, and current system prompt?",
+      "After you confirm, Baobab will read the entire public session projection returned by Pi's read-only projection API. It may include user/assistant messages, tool calls and results, context edits, compaction summaries, system messages stored in compaction entries, custom blocks, and multimodal blocks. Baobab will also call Pi's getAllTools() API. Pi materializes every configured tool definition and source metadata there, including inactive, hidden, deferred, and codemode tools. Baobab reads each configured tool name to join that inventory with the active names from getActiveTools(), then retains only normalized active definitions: name, description, exposure, parameter schema, and prompt guidelines. Source metadata and inactive tool fields are not serialized into the result. Baobab also reads the current effective system prompt from ctx.getSystemPrompt(), which may include prompt text assembled from current Pi configuration, context files, skills, and active tool guidance. That prompt is serialized as a separate field from system messages in the session projection; it is not the final provider request. Tool descriptions, schemas, guidelines, and prompt text may contain secrets; recognized credential-shaped JSON keys are refused, but arbitrary text is not scanned. The projection, selected definitions, and prompt stay in extension memory for this command and are discarded after fixed counts/status. No model request, network transmission, tool execution, persistence, or Pi writeback occurs. Applicable-context completeness, provider-final tools/prompt, and generation readiness remain unknown. Unsupported or inconsistent metadata discards the entire capture. Consent is one-use and all content access follows confirmation and a fresh session/idle check.",
       { timeout: SCOPE_PROJECTION_GRANT_LIFETIME_MS, signal: operation.controller.signal, blockedKind: "permission" },
     );
     if (!confirmed || Date.now() >= expiresAtMs || !scopeProjectionCaptureIsCurrent(pair, operation, ctx)) {
@@ -742,6 +742,7 @@ async function captureScopeProjection(pi: ExtensionAPI, ctx: ExtensionContext): 
     projection = ctx.sessionManager.buildSessionProjection();
     const configuredTools = pi.getAllTools();
     const activeToolNames = pi.getActiveTools();
+    const currentSystemPrompt = ctx.getSystemPrompt();
     result = serializeScopeProjectionForCallerValidatedGrant({
       currentBinding,
       grant,
@@ -752,6 +753,7 @@ async function captureScopeProjection(pi: ExtensionAPI, ctx: ExtensionContext): 
       nowMs: Date.now(),
       projection,
       toolInventory: { configuredTools, activeNames: activeToolNames },
+      currentSystemPrompt,
     });
     if (!scopeProjectionCaptureIsCurrent(pair, operation, ctx)) {
       ctx.ui.notify("Context capture was discarded because the Pi session changed during capture.", "warning");
@@ -759,7 +761,7 @@ async function captureScopeProjection(pi: ExtensionAPI, ctx: ExtensionContext): 
     }
     if (result.status === "scope-projection-serialized") {
       ctx.ui.notify(
-        `In-memory context projection and active-tool inventory normalized and discarded: ${result.projectedMessageCount} messages, ${result.contentBlockCount} supported content blocks, ${result.activeToolDefinitionCount} active tool definitions. Applicable context coverage, provider tool declarations, and generation readiness remain unknown.`,
+        `In-memory context projection, active-tool inventory, and current system prompt normalized and discarded: ${result.projectedMessageCount} messages, ${result.contentBlockCount} supported content blocks, ${result.activeToolDefinitionCount} active tool definitions. Applicable context coverage, provider tool/prompt declarations, and generation readiness remain unknown.`,
         "info",
       );
     } else {

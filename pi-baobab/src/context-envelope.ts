@@ -49,11 +49,12 @@ export interface ScopeProjectionRequest {
   grant: CallerValidatedGrant;
   expectedConsentVersion: string;
   requestedClasses: readonly ContextClass[];
-  accessScope: "public-session-projection-and-configured-tools-v3";
+  accessScope: "public-session-projection-configured-tools-current-system-prompt-v4";
   sourceSequenceKind: "extension-local-capture-ordinal";
   nowMs: number;
   projection: unknown;
   toolInventory: { configuredTools: unknown; activeNames: unknown };
+  currentSystemPrompt: unknown;
 }
 
 export interface ScopeProjectionToolDefinition {
@@ -94,12 +95,12 @@ export type ScopeProjectionResult =
   | { status: "not-authorized"; reason: "missing-grant" | "revoked" | "expired" | "scope-mismatch" }
   | { status: "stale"; reason: "binding-mismatch" }
   | { status: "incomplete"; reason: "unknown-applicability" | "unsupported-applicable-content" | "invalid-payload" | "limit-exceeded" }
-  | { status: "scope-projection-serialized"; json: string; byteLength: number; projectionEntryCount: number; projectedMessageCount: number; contentBlockCount: number; activeToolDefinitionCount: number; scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory"; toolInventoryCoverage: "normalized-active-definitions-from-full-configured-inventory"; sourceSequenceKind: "extension-local-capture-ordinal"; applicableContextCoverage: "unknown"; providerToolDeclarationsCoverage: "unknown"; targetGenerationReadiness: "not-established-by-codec" };
+  | { status: "scope-projection-serialized"; json: string; byteLength: number; projectionEntryCount: number; projectedMessageCount: number; contentBlockCount: number; activeToolDefinitionCount: number; scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory-plus-current-system-prompt"; toolInventoryCoverage: "normalized-active-definitions-from-full-configured-inventory"; currentSystemPromptSource: "ExtensionContext.getSystemPrompt-current-effective"; sourceSequenceKind: "extension-local-capture-ordinal"; applicableContextCoverage: "unknown"; providerToolDeclarationsCoverage: "unknown"; providerSystemPromptCoverage: "unknown"; targetGenerationReadiness: "not-established-by-codec" };
 
 export const CONTEXT_ENVELOPE_VERSION = 1;
 export const CONTEXT_ENVELOPE_LIMITS = Object.freeze({ maxBytes: 512 * 1024, maxRecords: 200, maxDepth: 16, maxNodes: 4096 });
-export const SCOPE_PROJECTION_CONSENT_VERSION = "session-projection-and-configured-tools-v3";
-export const SCOPE_PROJECTION_ACCESS_SCOPE = "public-session-projection-and-configured-tools-v3";
+export const SCOPE_PROJECTION_CONSENT_VERSION = "session-projection-tools-system-prompt-v4";
+export const SCOPE_PROJECTION_ACCESS_SCOPE = "public-session-projection-configured-tools-current-system-prompt-v4";
 export const SCOPE_PROJECTION_DESTINATION_ID = "baobab-context-envelope-memory";
 
 type PlainRecord = Record<string, unknown>;
@@ -631,7 +632,7 @@ function normalizeActiveToolInventory(value: unknown, budget: JsonBudget): Scope
 }
 
 export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProjectionRequest): ScopeProjectionResult {
-  if (!isPlainRecord(input) || !hasOnlyKeys(input, ["currentBinding", "grant", "expectedConsentVersion", "requestedClasses", "accessScope", "sourceSequenceKind", "nowMs", "projection", "toolInventory"])) {
+  if (!isPlainRecord(input) || !hasOnlyKeys(input, ["currentBinding", "grant", "expectedConsentVersion", "requestedClasses", "accessScope", "sourceSequenceKind", "nowMs", "projection", "toolInventory", "currentSystemPrompt"])) {
     return { status: "not-authorized", reason: "missing-grant" };
   }
   const current = dataValue(input, "currentBinding");
@@ -670,6 +671,9 @@ export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProj
     const budget: JsonBudget = { nodes: 0, stringBytes: 0 };
     const projection = dataValue(input, "projection");
     const toolDefinitions = normalizeActiveToolInventory(dataValue(input, "toolInventory"), budget);
+    const currentSystemPromptValue = dataValue(input, "currentSystemPrompt");
+    if (typeof currentSystemPromptValue !== "string") return { status: "incomplete", reason: "invalid-payload" };
+    const currentEffectiveSystemPrompt = boundedString(currentSystemPromptValue, budget);
     if (!isPlainRecord(projection)) return { status: "incomplete", reason: "invalid-payload" };
     const rawEntries = dataValue(projection, "entries");
     const rawProjectionMessages = dataValue(projection, "messages");
@@ -741,18 +745,21 @@ export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProj
     }
     const projectionEnvelope = {
       kind: "scope-projection",
-      version: 2,
+      version: 3,
       consentVersion: checked.consentVersion,
       accessScope: SCOPE_PROJECTION_ACCESS_SCOPE,
       destinationId: currentSnapshot.destinationId,
       binding: currentSnapshot,
       sourceSequenceKind: "extension-local-capture-ordinal",
-      scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory",
+      scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory-plus-current-system-prompt",
       toolInventoryCoverage: "normalized-active-definitions-from-full-configured-inventory",
+      currentEffectiveSystemPromptSource: "ExtensionContext.getSystemPrompt-current-effective",
       applicableContextCoverage: "unknown",
       providerToolDeclarationsCoverage: "unknown",
+      providerSystemPromptCoverage: "unknown",
       targetGenerationReadiness: "not-established-by-codec",
       sessionProjectionMetadata: { thinkingLevel: boundedString(rawThinkingLevel, budget), selectedSessionModel: sessionModel },
+      currentEffectiveSystemPrompt,
       messages,
       activeToolDefinitions: toolDefinitions,
     };
@@ -760,7 +767,7 @@ export function serializeScopeProjectionForCallerValidatedGrant(input: ScopeProj
     const byteLength = utf8.encode(json).byteLength;
     if (byteLength > CONTEXT_ENVELOPE_LIMITS.maxBytes) return { status: "incomplete", reason: "limit-exceeded" };
     return { status: "scope-projection-serialized", json, byteLength, projectionEntryCount: rawEntries.length,
-      projectedMessageCount, contentBlockCount, activeToolDefinitionCount: toolDefinitions.length, scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory", toolInventoryCoverage: "normalized-active-definitions-from-full-configured-inventory", sourceSequenceKind: "extension-local-capture-ordinal", applicableContextCoverage: "unknown", providerToolDeclarationsCoverage: "unknown",
+      projectedMessageCount, contentBlockCount, activeToolDefinitionCount: toolDefinitions.length, scopeCoverage: "normalized-public-message-projection-plus-active-tool-inventory-plus-current-system-prompt", toolInventoryCoverage: "normalized-active-definitions-from-full-configured-inventory", currentSystemPromptSource: "ExtensionContext.getSystemPrompt-current-effective", sourceSequenceKind: "extension-local-capture-ordinal", applicableContextCoverage: "unknown", providerToolDeclarationsCoverage: "unknown", providerSystemPromptCoverage: "unknown",
       targetGenerationReadiness: "not-established-by-codec" };
   } catch (error) {
     return { status: "incomplete", reason: error instanceof RangeError ? "limit-exceeded" : "invalid-payload" };
