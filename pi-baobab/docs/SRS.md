@@ -3002,6 +3002,8 @@ Typecheck preflight history: an earlier pre-compiler attempt stopped at pinned i
 
 Output-capture caveat: outer stdout/stderr are preserved as returned text fields; tool-reported outputBytes is metadata, not an independent raw-byte archive. The R4 result stores 68 UTF-8 stdout text bytes while the tool reports outputBytes=69; those values remain separate. The R5 result record preserves inner checker/TSC output file hashes and bytes separately. The R6 checker derivative adds cooperative animation-frame/import/page-operation bounds but was not run; attempt 5 stopped before server startup. No React render/browser interaction, API/Pi/model runtime, or requirement promotion follows. Counts remain 425 total: 3 Verified, 19 In Progress, 0 Blocked, 2 Not Started, and 401 Not Assessed.
 
+Scope binding and conversation resolver synthetic checks: the binding validator fixture reported 11 passing cases and the conversation resolver fixture reported 13 passing cases using local Bun. A strict five-file TypeScript `--noEmit --skipLibCheck` check also exited 0 using the pinned app image `sha256:73db2c4858a81e861ade02d378053b04c599a132c3d5edd54af863c24db76d4c`, with no network and a read-only worktree mount. The named container was absent before and after. The checks cover the reviewed synthetic inputs only; `--skipLibCheck` excludes external declaration diagnostics. They do not verify persisted scope catalogs, eligibility production, live authorization, UI integration, catalog revision rotation, or training operations. No requirement status is promoted by this evidence.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
