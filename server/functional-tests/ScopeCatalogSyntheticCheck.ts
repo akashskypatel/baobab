@@ -78,17 +78,25 @@ withDatabase((db, reopen) => {
   assert.notEqual(rename.catalog.revision, beforeRename.revision);
   assert.equal(db.prepare<[string], { display_name: string }>("SELECT display_name FROM training_scopes WHERE scope_id = ?")
     .get(child.scopeId)?.display_name, "Renamed child");
+  const beforeNoOpRename = readScopeCatalog(db);
   const noOpRename = renameScope(db, rename.catalog.revision, child.scopeId, "Renamed child");
   assert.equal(noOpRename.status, "unchanged");
   assert.equal(noOpRename.catalog.revision, rename.catalog.revision);
+  assert.deepEqual(noOpRename.catalog, beforeNoOpRename);
+  assert.deepEqual(readScopeCatalog(db), beforeNoOpRename);
+  assert.equal(db.prepare<[string], { display_name: string }>("SELECT display_name FROM training_scopes WHERE scope_id = ?")
+    .get(child.scopeId)?.display_name, "Renamed child");
 
   const related = setScopeParents(db, rename.catalog.revision, child.scopeId, [parentB.scopeId, parentA.scopeId]);
   assert.equal(related.status, "changed");
   assert.deepEqual(related.catalog.scopes.find(scope => scope.scopeId === child.scopeId)?.parentIds,
     [parentA.scopeId, parentB.scopeId].sort());
+  const beforeRelationNoOp = readScopeCatalog(db);
   const relationNoOp = setScopeParents(db, related.catalog.revision, child.scopeId, [parentA.scopeId, parentB.scopeId]);
   assert.equal(relationNoOp.status, "unchanged");
   assert.equal(relationNoOp.catalog.revision, related.catalog.revision);
+  assert.deepEqual(relationNoOp.catalog, beforeRelationNoOp);
+  assert.deepEqual(readScopeCatalog(db), beforeRelationNoOp);
 
   const resource = { type: "conversation" as const, id: "conversation-local-uuid" };
   const resolverResult = resolveConversationScope({
