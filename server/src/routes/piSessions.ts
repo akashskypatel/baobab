@@ -1,6 +1,11 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { OutgoingHttpHeaders, ServerResponse } from 'node:http';
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type Database from 'better-sqlite3';
+import type { FastifyInstance, FastifyPluginOptions, FastifyReply, FastifyRequest } from 'fastify';
+import { getDb } from '../db/index.js';
+import { createConversationResourceEnrollmentRepository } from '../db/conversation-resource-enrollments.js';
+import type { CurrentEnrollmentPairFacts } from '../db/conversation-resource-enrollments.js';
+import { createConversationEnrollmentChallengeStore } from '../services/conversation-enrollment-challenges.js';
 
 type PairState = 'pending' | 'approved';
 type SessionState = 'idle' | 'running' | 'sync_limited';
@@ -511,7 +516,36 @@ function requestKey(request: FastifyRequest, type: string): string {
   return `${request.ip}:${type}`;
 }
 
-export async function piSessionRoutes(fastify: FastifyInstance): Promise<void> {
+interface PiSessionRouteDependencies {
+  readonly database?: Database.Database;
+  readonly enrollmentChallenges?: ReturnType<typeof createConversationEnrollmentChallengeStore>;
+}
+
+function enrollmentPairFacts(pair: PairRecord): CurrentEnrollmentPairFacts {
+  return {
+    pairingId: pair.pairingId,
+    pairEpoch: pair.pairEpoch,
+    state: pair.state === 'approved' ? 'active' : 'missing',
+    leaseExpiresAtMs: Math.min(pair.browserCapabilityExpiresAt ?? 0, pair.bridgeLeaseExpiresAt, pair.browserLeaseExpiresAt),
+  };
+}
+
+export async function piSessionRoutes(
+  fastify: FastifyInstance,
+  _options?: FastifyPluginOptions,
+  dependencies: PiSessionRouteDependencies = {},
+): Promise<void> {
+  const enrollmentChallenges = dependencies.enrollmentChallenges ?? createConversationEnrollmentChallengeStore();
+  let enrollmentRepository: ReturnType<typeof createConversationResourceEnrollmentRepository> | undefined;
+  function getEnrollmentRepository(): ReturnType<typeof createConversationResourceEnrollmentRepository> | null {
+    if (enrollmentRepository) return enrollmentRepository;
+    try {
+      enrollmentRepository = createConversationResourceEnrollmentRepository(dependencies.database ?? getDb());
+      return enrollmentRepository;
+    } catch {
+      return null;
+    }
+  }
   const sweep = setInterval(expirePairs, SWEEP_INTERVAL_MS);
   sweep.unref();
   fastify.addHook('onClose', async () => {
@@ -625,6 +659,81 @@ export async function piSessionRoutes(fastify: FastifyInstance): Promise<void> {
       sessionId: pair.sessionId,
       pairEpoch: pair.pairEpoch,
       scope: 'visible-branch-and-turn-text',
+    });
+  });
+
+  fastify.register(async enrollmentRoutes => {
+    enrollmentRoutes.addHook('onRequest', async (_request, reply) => {
+      reply.header('cache-control', 'no-store');
+    });
+    enrollmentRoutes.setErrorHandler((error, _request, reply) => {
+      const statusCode = isObject(error) && typeof error.statusCode === 'number' ? error.statusCode : undefined;
+      const status = statusCode === 413 ? 413 : statusCode === 400 ? 400 : 500;
+      const code = status === 413 ? 'enrollment_request_too_large' :
+        status === 400 ? 'invalid_enrollment_request' : 'enrollment_request_failed';
+      return reply.code(status).send({ error: code });
+    });
+
+    enrollmentRoutes.post('/conversation-enrollment/challenges', { bodyLimit: 1024 }, async (request, reply) => {
+      expirePairs();
+      if (!allowRequest(requestKey(request, 'enrollment_challenge'), MAX_CLAIM_ATTEMPTS_PER_MINUTE)) {
+        return reply.code(429).send({ error: 'enrollment_rate_limited' });
+      }
+      const pair = authorizeBrowser(request, reply);
+      if (!pair) return;
+      const body = request.body as unknown;
+      if (!isObject(body) || !hasOnlyKeys(body, [])) return reply.code(400).send({ error: 'invalid_enrollment_challenge' });
+      const challenge = enrollmentChallenges.issue(pair);
+      if (!challenge) return reply.code(429).send({ error: 'enrollment_capacity_reached' });
+      return reply.code(201).send(challenge);
+    });
+
+    enrollmentRoutes.post('/conversation-enrollment/issue', { bodyLimit: 2 * 1024 }, async (request, reply) => {
+      expirePairs();
+      if (!allowRequest(requestKey(request, 'enrollment_issue'), MAX_CLAIM_ATTEMPTS_PER_MINUTE)) {
+        return reply.code(429).send({ error: 'enrollment_rate_limited' });
+      }
+      const pair = authorizeBrowser(request, reply);
+      if (!pair) return;
+      const body = request.body as unknown;
+      if (!isObject(body) || !hasOnlyKeys(body, ['attemptId', 'enrollmentConsentVersion']) ||
+          typeof body.attemptId !== 'string' || body.attemptId.length > 36 || body.enrollmentConsentVersion !== 1) {
+        return reply.code(400).send({ error: 'invalid_enrollment_confirmation' });
+      }
+      const repository = getEnrollmentRepository();
+      if (!repository) return reply.code(503).send({ error: 'enrollment_unavailable' });
+      const attemptId = enrollmentChallenges.consume(body.attemptId, pair);
+      if (!attemptId) return reply.code(409).send({ error: 'enrollment_challenge_unavailable' });
+      const pending = repository.issue({ attemptId, currentPair: () => enrollmentPairFacts(pair) });
+      if (!pending) return reply.code(409).send({ error: 'enrollment_unavailable' });
+      return reply.code(201).send(pending);
+    });
+
+    enrollmentRoutes.post('/conversation-enrollment/activate', { bodyLimit: 2 * 1024 }, async (request, reply) => {
+      expirePairs();
+      if (!allowRequest(requestKey(request, 'enrollment_activate'), MAX_CLAIM_ATTEMPTS_PER_MINUTE)) {
+        return reply.code(429).send({ error: 'enrollment_rate_limited' });
+      }
+      const pair = authorizeBrowser(request, reply);
+      if (!pair) return;
+      const body = request.body as unknown;
+      if (!isObject(body) || !hasOnlyKeys(body, ['attemptId', 'resourceId', 'secret']) ||
+          typeof body.attemptId !== 'string' || body.attemptId.length > 36 ||
+          typeof body.resourceId !== 'string' || body.resourceId.length > 36 ||
+          typeof body.secret !== 'string' || body.secret.length > 43) {
+        return reply.code(400).send({ error: 'invalid_enrollment_activation' });
+      }
+      const repository = getEnrollmentRepository();
+      if (!repository) return reply.code(503).send({ error: 'enrollment_unavailable' });
+      const result = repository.activate({
+        attemptId: body.attemptId,
+        resourceId: body.resourceId,
+        secret: body.secret,
+        currentPair: () => enrollmentPairFacts(pair),
+      });
+      if (result === 'denied') return reply.code(409).send({ error: 'enrollment_not_activatable' });
+      if (result === 'unknown') return reply.code(503).send({ error: 'enrollment_unavailable' });
+      return reply.send({ status: result });
     });
   });
 
