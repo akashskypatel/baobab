@@ -109,6 +109,8 @@ $runtimeFormat = '{{.Id}}|{{.Name}}|{{.Image}}|{{index .Config.Labels "org.baoba
 
 `SessionReplayCoreCheck.mjs` loads the actual reconnect effect and snapshot comparator from the panel's TypeScript syntax tree, and loads the actual Zustand store after transpilation. It supplies a synthetic stream and React ref stand-ins. Six cases cover stale/conflicting/early replay and retired callbacks, equivalent replay and warning clearing, accepted versus rejected candidate updates, newer replay invalidation, revoke and replacement during replay, and expiration. TypeScript is used for transpilation without an app build. This check supplies callback and store evidence only. Rendered acceptance still requires the isolated browser fixture above.
 
+Commit `22dc9c3` adds built-in synthetic retry coverage to `SessionReplayCoreCheck.mjs`: controlled transport failures exercise scheduled delays of 1, 2, 4, 8, 16, 30, and 30 seconds, and abort during the capped wait prevents another attempt. This establishes a 30-second delay cap and abort handling, not a finite retry budget or maximum attempt count. It is source coverage, not a live browser reconnect, SSE transport, Pi reconnect, or network result; the six-case run recorded above predates this addition, and no post-commit execution is claimed here.
+
 After a separate release, verify the checker, panel, and store hashes from the handoff. Reuse the pinned image, the local context/image gates above, and an exact-name absence preflight for `baobab-session-replay-core-check`. Run once with a 15-second outer bound. This command has no published ports and requires no app server or network access.
 
 ```powershell
