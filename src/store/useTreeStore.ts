@@ -198,7 +198,36 @@ export const useTreeStore = create<TreeState>((set, get) => ({
   },
 
   deleteConversation: async (id: string) => {
-    let transactionResult: 'deleted' | 'enrollment-in-progress';
+    let before: {
+      conversation: Conversation | undefined;
+      hasEnrollmentAttempt: boolean;
+      credential: import('../db/database').ConversationResourceCredential | undefined;
+    };
+    try {
+      before = await db.transaction('r', db.conversations, db.conversationResourceCredentials, db.conversationEnrollmentAttempts, async () => ({
+        conversation: await db.conversations.get(id),
+        hasEnrollmentAttempt: !!await db.conversationEnrollmentAttempts.get(id),
+        credential: await db.conversationResourceCredentials.get(id),
+      }));
+    } catch {
+      return { kind: 'failed' };
+    }
+    if (before.hasEnrollmentAttempt) return { kind: 'enrollment-in-progress' };
+    if (!before.conversation && before.credential) return { kind: 'failed' };
+
+    if (before.credential) {
+      try {
+        const { revokeConversationResourceCredential } = await import('../api/piSessions');
+        await revokeConversationResourceCredential({
+          resourceId: before.credential.resourceId,
+          secret: before.credential.secret,
+        });
+      } catch {
+        return { kind: 'failed' };
+      }
+    }
+
+    let transactionResult: 'deleted' | 'enrollment-in-progress' | 'state-changed';
     try {
       transactionResult = await db.transaction(
         'rw',
@@ -207,7 +236,17 @@ export const useTreeStore = create<TreeState>((set, get) => ({
         db.conversationResourceCredentials,
         db.conversationEnrollmentAttempts,
         async () => {
+          const currentConversation = await db.conversations.get(id);
+          if (before.conversation
+            ? !currentConversation || currentConversation.createdAt !== before.conversation.createdAt ||
+              currentConversation.rootNodeId !== before.conversation.rootNodeId
+            : !!currentConversation) return 'state-changed';
           if (await db.conversationEnrollmentAttempts.get(id)) return 'enrollment-in-progress';
+          const currentCredential = await db.conversationResourceCredentials.get(id);
+          if (before.credential
+            ? !currentCredential || currentCredential.resourceId !== before.credential.resourceId ||
+              currentCredential.secret !== before.credential.secret
+            : !!currentCredential) return 'state-changed';
           await db.nodes.where('conversationId').equals(id).delete();
           await db.conversationResourceCredentials.delete(id);
           await db.conversations.delete(id);
@@ -218,6 +257,7 @@ export const useTreeStore = create<TreeState>((set, get) => ({
       return { kind: 'failed' };
     }
     if (transactionResult === 'enrollment-in-progress') return { kind: transactionResult };
+    if (transactionResult === 'state-changed') return { kind: 'failed' };
 
     let wasCurrent = false;
     set((state) => {
