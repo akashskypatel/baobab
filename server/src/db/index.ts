@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { getDatabasePath } from '../services/storage.js';
+import { initializeScopeCatalog } from './scope-catalog.js';
 import { initializeToolReceiptSchema } from './tool-receipts.js';
 
 let _db: Database.Database | null = null;
@@ -44,4 +45,5 @@ export function initDatabase(db: Database.Database = getDb()): void {
   }
 
   initializeToolReceiptSchema(db);
+  initializeScopeCatalog(db);
 }

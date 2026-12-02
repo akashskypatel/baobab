@@ -66,7 +66,7 @@ function readSnapshotInTransaction(db: Database.Database): ScopeCatalogSnapshot 
   const meta = db.prepare<[], { revision: string }>(
     "SELECT revision FROM scope_catalog_meta WHERE catalog_id = 1",
   ).get();
-  if (!meta?.revision) throw new Error("scope-catalog-revision-missing");
+  if (typeof meta?.revision !== "string" || !meta.revision.trim()) throw new Error("scope-catalog-revision-missing");
   const scopes = db.prepare<[], ScopeRow>("SELECT scope_id, display_name FROM training_scopes ORDER BY scope_id").all();
   const edges = db.prepare<[], EdgeRow>(
     "SELECT parent_scope_id, child_scope_id FROM scope_parent_edges ORDER BY child_scope_id, parent_scope_id",
@@ -102,6 +102,38 @@ function isAcyclic(edges: readonly EdgeRow[]): boolean {
     return true;
   };
   return [...new Set(edges.flatMap(edge => [edge.parent_scope_id, edge.child_scope_id]))].every(visit);
+}
+
+function validateStoredCatalog(db: Database.Database): void {
+  const scopes = db.prepare<[], ScopeRow>("SELECT scope_id, display_name FROM training_scopes").all();
+  const scopeIds = new Set<string>();
+  for (const scope of scopes) {
+    if (typeof scope.scope_id !== "string" || !scope.scope_id.trim() || typeof scope.display_name !== "string" ||
+        !scope.display_name.trim() || scopeIds.has(scope.scope_id)) {
+      throw new Error("scope-catalog-scope-integrity-invalid");
+    }
+    scopeIds.add(scope.scope_id);
+  }
+
+  const revisions = db.prepare<[], { revision: string }>("SELECT revision FROM scope_catalog_revisions").all();
+  if (revisions.some(({ revision }) => typeof revision !== "string" || !revision.trim())) {
+    throw new Error("scope-catalog-revision-history-invalid");
+  }
+  const meta = db.prepare<[], { revision: string }>(
+    "SELECT revision FROM scope_catalog_meta WHERE catalog_id = 1",
+  ).get();
+  if (typeof meta?.revision !== "string" || !meta.revision.trim() ||
+      !revisions.some(({ revision }) => revision === meta.revision)) {
+    throw new Error("scope-catalog-current-revision-invalid");
+  }
+
+  const edges = db.prepare<[], EdgeRow>("SELECT parent_scope_id, child_scope_id FROM scope_parent_edges").all();
+  if (edges.some(edge => typeof edge.parent_scope_id !== "string" || !edge.parent_scope_id.trim() ||
+      typeof edge.child_scope_id !== "string" || !edge.child_scope_id.trim() ||
+      edge.parent_scope_id === edge.child_scope_id || !scopeIds.has(edge.parent_scope_id) || !scopeIds.has(edge.child_scope_id))) {
+    throw new Error("scope-catalog-edge-integrity-invalid");
+  }
+  if (!isAcyclic(edges)) throw new Error("scope-catalog-cycle-detected");
 }
 
 function invalidParents(parentIds: readonly string[], childId: string, existingScopeIds: ReadonlySet<string>): ScopeCatalogError | null {
@@ -145,12 +177,8 @@ export function initializeScopeCatalog(db: Database.Database): ScopeCatalogSnaps
       const revision = randomUUID();
       db.prepare("INSERT INTO scope_catalog_revisions (revision) VALUES (?)").run(revision);
       db.prepare("INSERT INTO scope_catalog_meta (catalog_id, revision) VALUES (1, ?)").run(revision);
-    } else {
-      const known = db.prepare<[string], { revision: string }>(
-        "SELECT revision FROM scope_catalog_revisions WHERE revision = ?",
-      ).get(meta.revision);
-      if (!meta.revision.trim() || !known) throw new Error("scope-catalog-revision-history-invalid");
     }
+    validateStoredCatalog(db);
     return readSnapshotInTransaction(db);
   }).immediate();
 }

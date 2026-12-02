@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveConversationScope } from "../../src/types/resolveConversationScope.js";
-import { createScope, initializeScopeCatalog, readScopeCatalog, renameScope, setScopeParents } from "../src/db/scope-catalog.js";
+import { initDatabase } from "../src/db/index.js";
+import { createScope, readScopeCatalog, renameScope, setScopeParents } from "../src/db/scope-catalog.js";
 
 function withDatabase(check: (db: Database.Database, reopen: () => Database.Database) => void): void {
   const directory = mkdtempSync(join(tmpdir(), "baobab-scope-catalog-"));
@@ -27,28 +28,36 @@ function withDatabase(check: (db: Database.Database, reopen: () => Database.Data
 }
 
 withDatabase((db, reopen) => {
-  db.exec("CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
-  db.prepare("INSERT INTO tags (id, name) VALUES (?, ?)").run("legacy-tag", "keep");
-  const before = initializeScopeCatalog(db);
+  db.exec("CREATE TABLE project_files (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, filename TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, storage_path TEXT NOT NULL, created_at INTEGER NOT NULL)");
+  db.prepare("INSERT INTO project_files (id, project_id, filename, mime_type, size_bytes, storage_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run("legacy-file", "project-a", "note.txt", "text/plain", 4, "/unused", 1);
+  db.exec("CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, color TEXT, created_at INTEGER NOT NULL)");
+  db.prepare("INSERT INTO tags (id, name, created_at) VALUES (?, ?, ?)").run("legacy-tag", "keep", 1);
+  initDatabase(db);
+  const before = readScopeCatalog(db);
   const reopened = reopen();
+  initDatabase(reopened);
   const after = readScopeCatalog(reopened);
   assert.equal(after.revision, before.revision);
   assert.deepEqual(after.scopes, []);
   assert.equal(reopened.prepare<[], { name: string }>("SELECT name FROM tags WHERE id = 'legacy-tag'").get()?.name, "keep");
+  assert.equal(reopened.prepare<[], { extracted_text: string | null }>("SELECT extracted_text FROM project_files WHERE id = 'legacy-file'").get()?.extracted_text, null);
 });
 
 withDatabase(db => {
   db.exec("CREATE TABLE scope_catalog_revisions (revision TEXT PRIMARY KEY)");
   db.prepare("INSERT INTO scope_catalog_revisions (revision) VALUES (?)").run("legacy-revision");
   const before = db.prepare<[], { sql: string }>("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'scope_catalog_revisions'").get()?.sql;
-  assert.throws(() => initializeScopeCatalog(db), /incompatible-scope_catalog_revisions-schema/);
+  assert.throws(() => initDatabase(db), /incompatible-scope_catalog_revisions-schema/);
   assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'scope_catalog_meta'").get(), undefined);
   assert.equal(db.prepare<[], { sql: string }>("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'scope_catalog_revisions'").get()?.sql, before);
   assert.equal(db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM scope_catalog_revisions WHERE revision = 'legacy-revision'").get()?.count, 1);
+  assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'project_files'").get() !== undefined, true);
 });
 
-withDatabase(db => {
-  const initial = initializeScopeCatalog(db);
+withDatabase((db, reopen) => {
+  initDatabase(db);
+  const initial = readScopeCatalog(db);
   assert.ok(initial.revision.length > 0);
   assert.deepEqual(initial.scopes, []);
   assert.deepEqual(Object.keys(initial).sort(), ["revision", "scopes"]);
@@ -126,6 +135,72 @@ withDatabase(db => {
   assert.throws(() => createScope(db, related.catalog.revision, "Rollback child", [parentA.scopeId]));
   assert.equal(readScopeCatalog(db).revision, related.catalog.revision);
   assert.equal(db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM training_scopes").get()?.count, 3);
+  const beforeReopen = readScopeCatalog(db);
+  const reopened = reopen();
+  initDatabase(reopened);
+  const afterReopen = readScopeCatalog(reopened);
+  assert.equal(afterReopen.revision, beforeReopen.revision);
+  assert.deepEqual(afterReopen.scopes, beforeReopen.scopes);
+});
+
+withDatabase(db => {
+  initDatabase(db);
+  const first = createScope(db, readScopeCatalog(db).revision, "Orphan source");
+  assert.equal(first.status, "changed");
+  if (first.status !== "changed") throw new Error("scope creation failed");
+  const revision = first.catalog.revision;
+  db.pragma("foreign_keys = OFF");
+  db.prepare("INSERT INTO scope_parent_edges (parent_scope_id, child_scope_id) VALUES (?, ?)")
+    .run("missing-parent", first.scopeId);
+  const before = db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM scope_parent_edges").get()?.count;
+  assert.throws(() => initDatabase(db), /scope-catalog-edge-integrity-invalid/);
+  assert.equal(readScopeCatalog(db).revision, revision);
+  assert.equal(db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM scope_parent_edges").get()?.count, before);
+});
+
+withDatabase(db => {
+  initDatabase(db);
+  const created = createScope(db, readScopeCatalog(db).revision, "Malformed value");
+  assert.equal(created.status, "changed");
+  if (created.status !== "changed") throw new Error("scope creation failed");
+  const revision = created.catalog.revision;
+  db.prepare("UPDATE training_scopes SET display_name = ? WHERE scope_id = ?").run(Buffer.from("blob-name"), created.scopeId);
+  const before = db.prepare<[string], { display_name: Buffer | string }>(
+    "SELECT display_name FROM training_scopes WHERE scope_id = ?",
+  ).get(created.scopeId)?.display_name;
+  assert.throws(() => initDatabase(db), /scope-catalog-scope-integrity-invalid/);
+  assert.equal(readScopeCatalog(db).revision, revision);
+  assert.deepEqual(db.prepare<[string], { display_name: Buffer | string }>(
+    "SELECT display_name FROM training_scopes WHERE scope_id = ?",
+  ).get(created.scopeId)?.display_name, before);
+});
+
+withDatabase(db => {
+  initDatabase(db);
+  const revision = readScopeCatalog(db).revision;
+  db.prepare("DELETE FROM scope_catalog_revisions WHERE revision = ?").run(revision);
+  assert.throws(() => initDatabase(db), /scope-catalog-current-revision-invalid/);
+  assert.equal(db.prepare<[], { revision: string }>("SELECT revision FROM scope_catalog_meta WHERE catalog_id = 1").get()?.revision, revision);
+  assert.equal(db.prepare<[string], { count: number }>("SELECT COUNT(*) AS count FROM scope_catalog_revisions WHERE revision = ?").get(revision)?.count, 0);
+});
+
+withDatabase(db => {
+  initDatabase(db);
+  const first = createScope(db, readScopeCatalog(db).revision, "Cycle A");
+  assert.equal(first.status, "changed");
+  if (first.status !== "changed") throw new Error("scope creation failed");
+  const second = createScope(db, first.catalog.revision, "Cycle B");
+  assert.equal(second.status, "changed");
+  if (second.status !== "changed") throw new Error("scope creation failed");
+  const revision = second.catalog.revision;
+  db.prepare("INSERT INTO scope_parent_edges (parent_scope_id, child_scope_id) VALUES (?, ?)")
+    .run(first.scopeId, second.scopeId);
+  db.prepare("INSERT INTO scope_parent_edges (parent_scope_id, child_scope_id) VALUES (?, ?)")
+    .run(second.scopeId, first.scopeId);
+  const before = db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM scope_parent_edges").get()?.count;
+  assert.throws(() => initDatabase(db), /scope-catalog-cycle-detected/);
+  assert.equal(readScopeCatalog(db).revision, revision);
+  assert.equal(db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM scope_parent_edges").get()?.count, before);
 });
 
 process.stdout.write("PASS ScopeCatalogSyntheticCheck\n");
