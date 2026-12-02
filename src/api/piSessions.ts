@@ -54,6 +54,13 @@ export interface PiConversationResourceCredentialIssue {
 }
 
 export type PiConversationEnrollmentActivationStatus = 'activated' | 'already-activated';
+export type PiConversationEnrollmentStatus = 'pending' | 'active' | 'revoked' | 'expired';
+
+export interface PiConversationEnrollmentStatusProof {
+  attemptId: string;
+  resourceId: string;
+  secret: string;
+}
 
 function isEnrollmentRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -80,12 +87,14 @@ function isCanonicalEnrollmentSecret(value: unknown): value is string {
   }
 }
 
-async function enrollmentRequest(path: string, capability: string, body: unknown): Promise<unknown> {
+async function enrollmentRequest(path: string, body: unknown, capability?: string): Promise<unknown> {
   let response: Response;
   try {
+    const headers: Record<string, string> = { Accept: 'application/json', 'Content-Type': 'application/json' };
+    if (capability !== undefined) headers.Authorization = `Bearer ${capability}`;
     response = await fetch(`${PI_API_URL}${path}`, {
       method: 'POST',
-      headers: { Accept: 'application/json', Authorization: `Bearer ${capability}`, 'Content-Type': 'application/json' },
+      headers,
       credentials: 'omit',
       cache: 'no-store',
       redirect: 'error',
@@ -293,7 +302,7 @@ export async function cancelPiPairingCode(code: string): Promise<void> {
 export async function requestConversationEnrollmentChallenge(
   capability: string,
 ): Promise<PiConversationEnrollmentChallenge> {
-  const value = await enrollmentRequest('/conversation-enrollment/challenges', capability, {});
+  const value = await enrollmentRequest('/conversation-enrollment/challenges', {}, capability);
   if (!isEnrollmentRecord(value) || !hasExactKeys(value, ['attemptId', 'expiresAtMs']) ||
       typeof value.attemptId !== 'string' || !UUID_V4_PATTERN.test(value.attemptId) ||
       !isSafeEnrollmentExpiry(value.expiresAtMs)) {
@@ -310,10 +319,10 @@ export async function issueConversationResourceCredential(
       !UUID_V4_PATTERN.test(confirmation.attemptId) || confirmation.enrollmentConsentVersion !== 1) {
     throw new PiSessionApiError('Conversation enrollment confirmation is invalid.');
   }
-  const value = await enrollmentRequest('/conversation-enrollment/issue', capability, {
+  const value = await enrollmentRequest('/conversation-enrollment/issue', {
     attemptId: confirmation.attemptId,
     enrollmentConsentVersion: confirmation.enrollmentConsentVersion,
-  });
+  }, capability);
   if (!isEnrollmentRecord(value) || !hasExactKeys(value, ['attemptId', 'resourceId', 'secret', 'expiresAtMs']) ||
       value.attemptId !== confirmation.attemptId || typeof value.resourceId !== 'string' ||
       !UUID_V4_PATTERN.test(value.resourceId) || !isCanonicalEnrollmentSecret(value.secret) ||
@@ -337,13 +346,33 @@ export async function activateConversationResourceCredential(
       !isCanonicalEnrollmentSecret(input.secret)) {
     throw new PiSessionApiError('Conversation enrollment activation is invalid.');
   }
-  const value = await enrollmentRequest('/conversation-enrollment/activate', capability, {
+  const value = await enrollmentRequest('/conversation-enrollment/activate', {
     attemptId: input.attemptId,
     resourceId: input.resourceId,
     secret: input.secret,
-  });
+  }, capability);
   if (!isEnrollmentRecord(value) || !hasExactKeys(value, ['status']) ||
       (value.status !== 'activated' && value.status !== 'already-activated')) {
+    throw new PiSessionApiError('Conversation enrollment response is invalid.');
+  }
+  return value.status;
+}
+
+export async function getConversationEnrollmentStatus(
+  proof: PiConversationEnrollmentStatusProof,
+): Promise<PiConversationEnrollmentStatus> {
+  if (!isEnrollmentRecord(proof) || typeof proof.attemptId !== 'string' || typeof proof.resourceId !== 'string' ||
+      !UUID_V4_PATTERN.test(proof.attemptId) || !UUID_V4_PATTERN.test(proof.resourceId) ||
+      !isCanonicalEnrollmentSecret(proof.secret)) {
+    throw new PiSessionApiError('Conversation enrollment status proof is invalid.');
+  }
+  const value = await enrollmentRequest('/conversation-enrollment/status', {
+    attemptId: proof.attemptId,
+    resourceId: proof.resourceId,
+    secret: proof.secret,
+  });
+  if (!isEnrollmentRecord(value) || !hasExactKeys(value, ['status']) ||
+      (value.status !== 'pending' && value.status !== 'active' && value.status !== 'revoked' && value.status !== 'expired')) {
     throw new PiSessionApiError('Conversation enrollment response is invalid.');
   }
   return value.status;

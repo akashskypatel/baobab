@@ -3,9 +3,11 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { BACKEND_URL } from '../../src/api/backend.js';
 import {
   activateConversationResourceCredential,
+  getConversationEnrollmentStatus,
   issueConversationResourceCredential,
   PiSessionApiError,
   requestConversationEnrollmentChallenge,
+  type PiConversationEnrollmentStatusProof,
   type PiConversationEnrollmentIssueRequest,
 } from '../../src/api/piSessions.js';
 
@@ -158,6 +160,34 @@ async function run(): Promise<void> {
     await safeFailure(() => activateConversationResourceCredential(capability, issued),
       'Conversation enrollment response is invalid.');
     assert.equal(calls.length, 10, 'unexpected activation response fields are rejected once');
+
+    const statusProof = { attemptId, resourceId, secret, projectId: 'not-authority' } as
+      PiConversationEnrollmentStatusProof & { projectId: string };
+    for (const status of ['pending', 'active', 'revoked', 'expired'] as const) {
+      queueJson({ status });
+      assert.equal(await getConversationEnrollmentStatus(statusProof), status);
+      const call = calls[calls.length - 1];
+      assert.equal(call.url === `${BACKEND_URL}/api/pi/conversation-enrollment/status`, true);
+      assert.equal(call.method === 'POST', true);
+      assert.equal(call.authorization, null, 'proof status uses no bearer header');
+      assert.equal(call.credentials === 'omit', true);
+      assert.equal(call.cache === 'no-store', true);
+      assert.equal(call.redirect === 'error', true);
+      assert.equal(JSON.stringify(call.body) === JSON.stringify({ attemptId, resourceId, secret }), true);
+    }
+    assert.equal(calls.length, 14, 'each status request is sent once');
+
+    const statusMarker = 'SYNTHETIC_STATUS_ERROR_MUST_NOT_ESCAPE';
+    queueJson({ status: 'unknown', error: statusMarker }, 500);
+    await safeFailure(() => getConversationEnrollmentStatus(statusProof),
+      'Conversation enrollment request failed.', 500, statusMarker);
+    assert.equal(calls.length, 15, 'status error is not retried');
+    assert.equal(calls[14].authorization, null, 'status error request has no bearer header');
+
+    queueJson({ status: 'unknown' });
+    await safeFailure(() => getConversationEnrollmentStatus(statusProof),
+      'Conversation enrollment response is invalid.');
+    assert.equal(calls.length, 16, 'invalid status is rejected once');
     assert.equal(responses.length, 0, 'all mocked responses were consumed');
   } finally {
     globalThis.fetch = originalFetch;
