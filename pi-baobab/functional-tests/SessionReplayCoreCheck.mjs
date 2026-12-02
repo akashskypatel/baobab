@@ -195,6 +195,29 @@ try {
   stopRetry();
   await flush();
   assert.equal(retryStarted, startsBeforeAbort, 'abort during capped wait prevents another attempt');
+  state().clearPairing();
+  state().setPairing({ ...retryPair, pairingId: 'D', pairEpoch: 'E4', capability: 'retry-fixture-next' });
+  const nextDelays = [];
+  const nextRef = { current: 0 };
+  const nextControllerRef = { current: null };
+  let stopNext;
+  try {
+    stopNext = startReplay(
+      state().capability, state().pairingId, usePiSessionStore, nextRef, nextControllerRef, { current: true },
+      state().setConnection, state().setSnapshot, state().clearPairing,
+      () => Promise.reject(new Error('synthetic_transport_failure')), SyntheticApiError,
+      (delay, signal) => new Promise((_, reject) => {
+        nextDelays.push(delay);
+        signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+      }), () => {},
+    );
+    await flush();
+    assert.equal(nextDelays[0], 1_000, 'a fresh effect invocation resets backoff');
+    passed.push('fresh_effect_invocation_resets_retry_backoff');
+  } finally {
+    stopNext?.();
+    state().clearPairing();
+  }
   passed.push('retry_backoff_caps_and_abort_stops_next_attempt');
 } finally {
   stopRetry?.();
