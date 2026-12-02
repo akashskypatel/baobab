@@ -30,6 +30,8 @@ export function SidebarConvItem({
   onDragEnd,
 }: SidebarConvItemProps) {
   const navigate = useNavigate();
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
   const [editValue, setEditValue] = useState(conv.title);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -126,10 +128,22 @@ export function SidebarConvItem({
         <button
           onClick={(e) => {
             e.stopPropagation();
-            useTreeStore.getState().deleteConversation(conv.id);
-            if (isActive) {
-              navigate('/');
-            }
+            void (async () => {
+              try {
+                const result = await useTreeStore.getState().deleteConversation(conv.id);
+                if (result.kind === 'enrollment-in-progress') {
+                  window.alert('This conversation has an unresolved enrollment and cannot be deleted.');
+                  return;
+                }
+                if (result.kind === 'failed') {
+                  window.alert('Failed to delete conversation.');
+                  return;
+                }
+                if (result.wasCurrent && isActiveRef.current) navigate('/');
+              } catch {
+                window.alert('Failed to delete conversation.');
+              }
+            })();
           }}
           className="opacity-0 group-hover:opacity-100 text-[var(--color-text-muted)] hover:text-red-500 transition-all"
           title="Delete conversation"

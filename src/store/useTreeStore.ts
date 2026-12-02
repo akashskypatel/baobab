@@ -4,6 +4,11 @@ import type { ToolCallRecord } from '../api/providers/types';
 import { db } from '../db/database';
 import { useSettingsStore } from './useSettingsStore';
 
+export type DeleteConversationResult =
+  | { kind: 'deleted'; wasCurrent: boolean }
+  | { kind: 'enrollment-in-progress' }
+  | { kind: 'failed' };
+
 interface TreeState {
   conversations: Conversation[];
   currentConversation: Conversation | null;
@@ -21,7 +26,7 @@ interface TreeState {
   loadConversations: () => Promise<void>;
   loadConversation: (id: string) => Promise<void>;
   createConversation: (title?: string, systemPrompt?: string) => Promise<Conversation>;
-  deleteConversation: (id: string) => Promise<void>;
+  deleteConversation: (id: string) => Promise<DeleteConversationResult>;
   updateConversationTitle: (id: string, title: string) => Promise<void>;
   selectNode: (nodeId: string | null, browseOnly?: boolean) => void;
   setReplyTarget: (nodeId: string | null) => void;
@@ -193,15 +198,32 @@ export const useTreeStore = create<TreeState>((set, get) => ({
   },
 
   deleteConversation: async (id: string) => {
-    await db.transaction('rw', db.nodes, db.conversations, db.conversationResourceCredentials, async () => {
-      await db.nodes.where('conversationId').equals(id).delete();
-      await db.conversationResourceCredentials.delete(id);
-      await db.conversations.delete(id);
-    });
+    let transactionResult: 'deleted' | 'enrollment-in-progress';
+    try {
+      transactionResult = await db.transaction(
+        'rw',
+        db.nodes,
+        db.conversations,
+        db.conversationResourceCredentials,
+        db.conversationEnrollmentAttempts,
+        async () => {
+          if (await db.conversationEnrollmentAttempts.get(id)) return 'enrollment-in-progress';
+          await db.nodes.where('conversationId').equals(id).delete();
+          await db.conversationResourceCredentials.delete(id);
+          await db.conversations.delete(id);
+          return 'deleted';
+        },
+      );
+    } catch {
+      return { kind: 'failed' };
+    }
+    if (transactionResult === 'enrollment-in-progress') return { kind: transactionResult };
 
+    let wasCurrent = false;
     set((state) => {
       const conversations = state.conversations.filter((c) => c.id !== id);
       const isCurrent = state.currentConversation?.id === id;
+      wasCurrent = isCurrent;
       return {
         conversations,
         currentConversation: isCurrent ? null : state.currentConversation,
@@ -210,6 +232,7 @@ export const useTreeStore = create<TreeState>((set, get) => ({
         replyTargetNodeId: isCurrent ? null : state.replyTargetNodeId,
       };
     });
+    return { kind: 'deleted', wasCurrent };
   },
 
   updateConversationTitle: async (id: string, title: string) => {

@@ -58,6 +58,8 @@ export function Sidebar({ onOpenPiSession }: { onOpenPiSession: () => void }) {
   }, []);
 
   const activeConvId = location.pathname.match(/^\/c\/(.+)/)?.[1];
+  const activeConvIdRef = useRef(activeConvId);
+  activeConvIdRef.current = activeConvId;
 
   useEffect(() => {
     useTreeStore.getState().loadConversations();
@@ -673,9 +675,24 @@ export function Sidebar({ onOpenPiSession }: { onOpenPiSession: () => void }) {
           <button
             className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-red-500 hover:bg-[var(--color-bg-hover)] transition-colors"
             onClick={() => {
-              useTreeStore.getState().deleteConversation(contextMenu.id);
-              if (activeConvId === contextMenu.id) navigate('/');
+              const conversationId = contextMenu.id;
               setContextMenu(null);
+              void (async () => {
+                try {
+                  const result = await useTreeStore.getState().deleteConversation(conversationId);
+                  if (result.kind === 'enrollment-in-progress') {
+                    window.alert('This conversation has an unresolved enrollment and cannot be deleted.');
+                    return;
+                  }
+                  if (result.kind === 'failed') {
+                    window.alert('Failed to delete conversation.');
+                    return;
+                  }
+                  if (result.wasCurrent && activeConvIdRef.current === conversationId) navigate('/');
+                } catch {
+                  window.alert('Failed to delete conversation.');
+                }
+              })();
             }}
           >
             <Trash2 size={12} />
