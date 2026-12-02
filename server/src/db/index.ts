@@ -3,6 +3,10 @@ import { initializeConversationResourceCapabilities } from './conversation-resou
 import { getDatabasePath } from '../services/storage.js';
 import { initializeScopeCatalog } from './scope-catalog.js';
 import { initializeToolReceiptSchema } from './tool-receipts.js';
+import {
+  createConversationResourceEnrollmentRepository,
+  initializeConversationResourceEnrollmentSchema,
+} from './conversation-resource-enrollments.js';
 
 let _db: Database.Database | null = null;
 
@@ -48,4 +52,9 @@ export function initDatabase(db: Database.Database = getDb()): void {
   initializeToolReceiptSchema(db);
   initializeScopeCatalog(db);
   initializeConversationResourceCapabilities(db);
+  initializeConversationResourceEnrollmentSchema(db);
+  const enrollmentRepository = createConversationResourceEnrollmentRepository(db);
+  if (enrollmentRepository.invalidatePendingOnRestart() === null) {
+    throw new Error('conversation-resource-enrollment-startup-invalidation-failed');
+  }
 }

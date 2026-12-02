@@ -3,6 +3,7 @@ import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { initDatabase } from "../src/db/index.js";
 import {
   authorizeConversationResource,
   createConversationResourceCapability,
@@ -43,9 +44,11 @@ const activePair: CurrentEnrollmentPairFacts = {
 };
 
 withDatabase((db, reopen) => {
-  initializeConversationResourceCapabilities(db);
+  initDatabase(db);
   const legacy = createConversationResourceCapability(db);
-  initializeConversationResourceEnrollmentSchema(db);
+  assert.equal(db.prepare<[], { count: number }>(
+    "SELECT COUNT(*) AS count FROM conversation_resource_enrollments_v1",
+  ).get()?.count, 0, "fresh startup creates an empty enrollment table");
   let nowMs = 1_000;
   let pair = activePair;
   const repository = createConversationResourceEnrollmentRepository(db, () => nowMs);
@@ -170,6 +173,35 @@ withDatabase((db, reopen) => {
   ).get()?.count, 2, "v1 row set preserves original and only activated resource");
 });
 
+withDatabase((db, reopen) => {
+  initDatabase(db);
+  const active = createConversationResourceCapability(db);
+  const repository = createConversationResourceEnrollmentRepository(db, () => 2_000);
+  const pending = repository.issue({
+    attemptId: "50000000-0000-4000-8000-000000000005",
+    currentPair: () => activePair,
+  });
+  assert.equal(!!pending, true);
+  if (!pending) throw new Error("startup_fixture_pending_missing");
+  const reopened = reopen();
+  reopened.exec(`CREATE TEMP TRIGGER fail_pending_restart_invalidation
+    BEFORE UPDATE OF state ON conversation_resource_enrollments_v1
+    WHEN OLD.state = 'pending' AND NEW.state = 'revoked'
+    BEGIN SELECT RAISE(ABORT, 'forced startup invalidation failure'); END`);
+  assert.throws(() => initDatabase(reopened), /conversation-resource-enrollment-startup-invalidation-failed/);
+  assert.equal(reopened.prepare<[string], { state: string }>(
+    "SELECT state FROM conversation_resource_enrollments_v1 WHERE attempt_id = ?",
+  ).get(pending.attemptId)?.state, "pending", "failed startup invalidation rolls back the pending state");
+  assert.deepEqual(authorizeConversationResource(reopened, active.resourceId, active.secret), { status: "authorized" });
+  reopened.exec("DROP TRIGGER fail_pending_restart_invalidation");
+  initDatabase(reopened);
+  assert.equal(reopened.prepare<[string], { state: string }>(
+    "SELECT state FROM conversation_resource_enrollments_v1 WHERE attempt_id = ?",
+  ).get(pending.attemptId)?.state, "revoked", "startup invalidates persisted pending enrollment");
+  assert.deepEqual(authorizeConversationResource(reopened, active.resourceId, active.secret), { status: "authorized" });
+  assert.equal(authorizeConversationResource(reopened, pending.resourceId, pending.secret).status, "denied");
+});
+
 withDatabase(db => {
   initializeConversationResourceCapabilities(db);
   const legacy = createConversationResourceCapability(db);
@@ -179,7 +211,13 @@ withDatabase(db => {
   const schemaBefore = db.prepare<[], { sql: string }>(
     "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'conversation_resource_enrollments_v1'",
   ).get()?.sql;
-  assert.throws(() => initializeConversationResourceEnrollmentSchema(db), /incompatible-conversation-resource-enrollment-v1-schema/);
+  assert.throws(() => initDatabase(db), /incompatible-conversation-resource-enrollment-v1-schema/);
+  assert.equal(db.prepare<[], { name: string }>(
+    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'tool_receipts_v1'",
+  ).get()?.name, "tool_receipts_v1", "earlier receipt initialization commits independently");
+  assert.equal(db.prepare<[], { name: string }>(
+    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'scope_catalog_meta'",
+  ).get()?.name, "scope_catalog_meta", "earlier scope initialization commits independently");
   assert.equal(db.prepare<[], { sql: string }>(
     "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'conversation_resource_enrollments_v1'",
   ).get()?.sql, schemaBefore);
