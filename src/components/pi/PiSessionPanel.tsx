@@ -4,17 +4,25 @@ import {
   cancelPiPairingCode,
   cancelPiCandidate,
   claimPiPairingCode,
-  getPiSessionSnapshot,
   PiSessionApiError,
   readPiSessionStream,
   revokePiSession,
   sendPiSessionHeartbeat,
 } from '../../api/piSessions';
 import { usePiSessionStore } from '../../store/usePiSessionStore';
-import type { PiCandidateBranch, PiCandidateSet, PiSessionStreamEvent } from '../../types/piSession';
+import type { PiCandidateBranch, PiCandidateSet, PiSessionSnapshot, PiSessionStreamEvent } from '../../types/piSession';
 
 interface PiSessionPanelProps {
   onClose: () => void;
+}
+
+function sameVisibleSnapshot(current: PiSessionSnapshot, replay: PiSessionSnapshot): boolean {
+  return current.state === replay.state && current.entryCount === replay.entryCount &&
+    current.entries.length === replay.entries.length && current.entries.every((entry, index) => {
+      const next = replay.entries[index];
+      return entry.id === next.id && entry.parentId === next.parentId &&
+        entry.role === next.role && entry.text === next.text;
+    });
 }
 
 type LocalCandidateDraftMode = 'editing' | 'kept';
@@ -256,35 +264,55 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     if (!capability || !pairingId) return;
     const controller = new AbortController();
     const attempt = ++streamAttempt.current;
-    const isCurrentAttempt = () => streamAttempt.current === attempt && !controller.signal.aborted && mounted.current;
+    const isCurrentAttempt = () => {
+      const current = usePiSessionStore.getState();
+      return streamAttempt.current === attempt && !controller.signal.aborted && mounted.current &&
+        current.pairingId === pairingId && current.capability === capability;
+    };
     streamController.current = controller;
     let stopAfterStream = false;
     let retryDelay = 1_000;
 
-    const onEvent = (event: PiSessionStreamEvent) => {
-      if (!isCurrentAttempt()) return;
-      if (event.type === 'snapshot') {
-        setSnapshot(event.snapshot);
-        setConnection('connected', undefined, pairingId);
-      } else if (event.type === 'candidate') {
-        usePiSessionStore.getState().setCandidateEvent(event);
-        setCandidateError(null);
-      } else {
-        if (event.pairingId !== pairingId) return;
-        stopAfterStream = true;
-        clearPairing('revoked', pairingId);
-      }
-    };
-
     const run = async () => {
-      while (!controller.signal.aborted && !stopAfterStream) {
-        try {
-          const initial = await getPiSessionSnapshot(capability, controller.signal);
+      while (isCurrentAttempt() && !stopAfterStream) {
+        let receiving = true;
+        let replayAccepted = false;
+        const onEvent = (event: PiSessionStreamEvent) => {
+          if (!receiving || !isCurrentAttempt()) return;
+          const current = usePiSessionStore.getState();
+          if (event.type === 'revoked') {
+            if (event.pairingId !== pairingId) return;
+            stopAfterStream = true;
+            clearPairing('revoked', pairingId);
+            return;
+          }
+
+          const incoming = event.type === 'snapshot' ? event.snapshot : event;
+          if (incoming.pairingId !== pairingId || incoming.bridgeId !== current.bridgeId ||
+              incoming.sessionId !== current.sessionId || incoming.pairEpoch !== current.pairEpoch) return;
+
+          if (event.type === 'candidate') {
+            if (!replayAccepted) return;
+            current.setCandidateEvent(event);
+            if (usePiSessionStore.getState().candidateSet !== current.candidateSet) setCandidateError(null);
+            return;
+          }
+
+          const replay = event.snapshot;
+          if (current.snapshot && replay.sequence <= current.snapshot.sequence) {
+            if (replay.sequence !== current.snapshot.sequence || !sameVisibleSnapshot(current.snapshot, replay)) return;
+          } else {
+            setSnapshot(replay);
+            if (usePiSessionStore.getState().snapshot !== replay) return;
+          }
           if (!isCurrentAttempt()) return;
-          if (initial) setSnapshot(initial);
-          setConnection('connected', undefined, pairingId);
+          replayAccepted = true;
+          setConnection('connected', replay.state === 'sync_limited' ? 'This active branch exceeds the sync limit.' : null, pairingId);
+        };
+
+        try {
           await readPiSessionStream(capability, controller.signal, onEvent);
-          if (stopAfterStream || controller.signal.aborted) return;
+          if (stopAfterStream || !isCurrentAttempt()) return;
           setConnection('disconnected', 'The Pi connection closed. The last snapshot may be stale.', pairingId);
         } catch (caught) {
           if (!isCurrentAttempt()) return;
@@ -293,6 +321,8 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
             return;
           }
           setConnection('disconnected', 'Baobab cannot reach the Pi session. The last snapshot may be stale.', pairingId);
+        } finally {
+          receiving = false;
         }
         try {
           await wait(retryDelay, controller.signal);

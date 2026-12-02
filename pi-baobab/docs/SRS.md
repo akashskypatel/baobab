@@ -3072,6 +3072,8 @@ Establish the application structure and Pi integration.
 
 Status: In progress. API and app builds passed. The actual Pi 1.6.1 RPC/API runner passed with synthetic session data. Browser checks confirmed landing access, connection, revoke, and fresh reauthorization. Browser transport reconnect and expiry remain unverified.
 
+The reconnect panel now waits for an equivalent current SSE snapshot or a newer full snapshot before it reports connected or admits candidate replay. The offline `SessionReplayCoreCheck.mjs` run passed six callback and store cases across four synthetic streams, including stale replay, replacement, and a synthetic authorization-expiry response. The pinned-image offline app-config typecheck exited 0 with the panel and TSX fixture included, strict mode enabled, and `skipLibCheck` retained. The rendered fixture's first attempt stopped at image preflight with zero browser cases. Rendered reconnect, live Pi reconnect, and lease-expiry timing remain unverified. Requirement statuses remain unchanged.
+
 The Unsloth import/device check confirmed callable imports and two CUDA devices. It did not load the Gemma model or verify training compatibility. Section 21.4 records the r1 launcher failure and r2 result.
 
 Required results:

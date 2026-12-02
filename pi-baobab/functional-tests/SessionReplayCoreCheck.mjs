@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { compileFunction } from 'node:vm';
+import ts from 'typescript';
+
+const panelPath = new URL('../../src/components/pi/PiSessionPanel.tsx', import.meta.url);
+const storePath = new URL('../../src/store/usePiSessionStore.ts', import.meta.url);
+const panel = ts.createSourceFile('PiSessionPanel.tsx', readFileSync(panelPath, 'utf8'), ts.ScriptTarget.ES2020, true, ts.ScriptKind.TSX);
+
+function one(items, label) {
+  assert.equal(items.length, 1, label);
+  return items[0];
+}
+
+function transpile(source) {
+  const result = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+    reportDiagnostics: true,
+  });
+  assert.equal(result.diagnostics?.filter((item) => item.category === ts.DiagnosticCategory.Error).length, 0, 'source transpilation');
+  return result.outputText;
+}
+
+const declarations = panel.statements.filter(ts.isFunctionDeclaration);
+const snapshotComparator = one(declarations.filter((node) => node.name?.text === 'sameVisibleSnapshot'), 'snapshot comparator');
+const component = one(declarations.filter((node) => node.name?.text === 'PiSessionPanel'), 'session panel');
+const replayEffect = one(component.body.statements.flatMap((node) => {
+  if (!ts.isExpressionStatement(node) || !ts.isCallExpression(node.expression) ||
+      node.expression.expression.getText(panel) !== 'useEffect') return [];
+  const callback = node.expression.arguments[0];
+  return callback && ts.isArrowFunction(callback) && callback.getText(panel).includes('let replayAccepted = false') ? [callback] : [];
+}), 'replay effect');
+
+const storeExports = {};
+compileFunction(transpile(readFileSync(storePath, 'utf8')), ['exports', 'require'])(storeExports, createRequire(storePath));
+const { usePiSessionStore } = storeExports;
+const state = usePiSessionStore.getState;
+const effectSource = transpile(`${snapshotComparator.getText(panel)}\nfunction invokeReplay() { return (${replayEffect.getText(panel)})(); }`);
+const startReplay = compileFunction(`${effectSource}\nreturn invokeReplay();`, [
+  'capability', 'pairingId', 'usePiSessionStore', 'streamAttempt', 'streamController', 'mounted',
+  'setConnection', 'setSnapshot', 'clearPairing', 'readPiSessionStream', 'PiSessionApiError', 'wait', 'setCandidateError',
+]);
+
+class SyntheticApiError extends Error {
+  constructor(statusCode) {
+    super('synthetic_auth_error');
+    this.statusCode = statusCode;
+  }
+}
+
+const pair = { pairingId: 'A', bridgeId: 'X', sessionId: 'S', pairEpoch: 'E1' };
+const claim = { ...pair, capability: 'fixture-only', expiresAt: 100_000, scope: 'visible-branch-and-turn-text' };
+const snapshot = { ...pair, protocolVersion: 1, sequence: 8, state: 'idle', entryCount: 1,
+  entries: [{ id: 'V8', parentId: null, role: 'user', text: 'synthetic visible entry' }] };
+const candidate = { ...pair, type: 'candidate', setId: 'set', setGeneration: 1, baseEntryId: 'V8', snapshotSequence: 8,
+  branchId: 'branch', branchIndex: 0, branchCount: 1, branchSequence: 0, setState: 'active', state: 'pending',
+  setStopRequested: false, outputExpired: false, cancelRequested: false,
+  modelId: 'fixture-model', requestedTokensPerBranch: 1, requestedTokensTotal: 1 };
+const streams = [];
+const ref = { current: 0 };
+const controllerRef = { current: null };
+const passed = [];
+let candidateError;
+const start = () => startReplay(
+  state().capability, state().pairingId, usePiSessionStore, ref, controllerRef, { current: true },
+  state().setConnection, state().setSnapshot, state().clearPairing,
+  (_capability, signal, deliver) => new Promise((resolve, reject) => {
+    if (streams.length >= 4) { reject(new Error('fixture_stream_count_exceeded')); return; }
+    signal.addEventListener('abort', resolve, { once: true });
+    streams.push({ deliver, resolve, reject });
+  }), SyntheticApiError, async () => {}, (error) => { candidateError = error; },
+);
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const receive = (stream, replay) => stream.deliver({ type: 'snapshot', snapshot: replay });
+
+let stopA;
+let stopB;
+try {
+  state().setPairing(claim);
+  stopA = start();
+  const first = streams[0];
+  assert.equal(state().connection, 'connecting');
+  receive(first, snapshot);
+  assert.equal(state().connection, 'connected');
+  first.resolve();
+  await tick();
+  assert.equal(streams.length, 2);
+  assert.equal(state().connection, 'disconnected');
+  assert.ok(state().error);
+  const retry = streams[1];
+  const beforeReplay = state();
+  first.deliver({ type: 'revoked', pairingId: pair.pairingId });
+  for (const invalid of [{ ...snapshot, pairEpoch: 'old', sequence: 10 }, { ...snapshot, sequence: 7 },
+    { ...snapshot, entries: [{ ...snapshot.entries[0], text: 'conflicting' }] }]) {
+    receive(retry, invalid);
+    retry.deliver({ ...candidate, replay: true, text: '' });
+    assert.equal(state(), beforeReplay);
+  }
+  passed.push('retired_stream_stale_conflict_and_early_candidate');
+
+  receive(retry, structuredClone(snapshot));
+  assert.equal(state().snapshot, snapshot);
+  assert.equal(state().connection, 'connected');
+  assert.equal(state().error, null);
+  passed.push('equivalent_replay_clears_transport_warning');
+  retry.deliver(candidate);
+  candidateError = 'synthetic cancel failure';
+  const beforeDuplicate = state();
+  retry.deliver(candidate);
+  assert.equal(state(), beforeDuplicate);
+  assert.equal(candidateError, 'synthetic cancel failure');
+  retry.deliver({ ...candidate, branchSequence: 1, state: 'streaming', delta: 'synthetic delta' });
+  assert.equal(state().candidateSet?.branches[0]?.sequence, 1);
+  assert.equal(candidateError, null);
+  passed.push('candidate_warning_changes_only_on_accepted_event');
+
+  receive(retry, { ...snapshot, sequence: 9, state: 'sync_limited', entryCount: 201, entries: [] });
+  assert.equal(state().error, 'This active branch exceeds the sync limit.');
+  assert.equal(state().candidateSet, null);
+  passed.push('newer_replay_updates_notice_and_invalidates_candidate');
+
+  retry.resolve();
+  await tick();
+  assert.equal(streams.length, 3);
+  const interrupted = streams[2];
+  interrupted.deliver({ type: 'revoked', pairingId: pair.pairingId });
+  assert.equal(state().connection, 'revoked');
+  assert.equal(state().snapshot, null);
+  assert.equal(state().capability, null);
+  const replacement = { ...claim, pairingId: 'B', pairEpoch: 'E2', capability: 'replacement-fixture' };
+  state().setPairing(replacement);
+  const pendingReplacement = state();
+  receive(interrupted, { ...snapshot, sequence: 10 });
+  interrupted.deliver(candidate);
+  interrupted.deliver({ type: 'revoked', pairingId: pair.pairingId });
+  assert.equal(state(), pendingReplacement);
+  stopA();
+  stopB = start();
+  assert.equal(streams.length, 4);
+  receive(streams[3], { ...snapshot, pairingId: replacement.pairingId, pairEpoch: replacement.pairEpoch });
+  assert.equal(state().connection, 'connected');
+  assert.equal(state().snapshot?.pairEpoch, 'E2');
+  passed.push('revoke_during_replay_and_replace');
+
+  streams[3].reject(new SyntheticApiError(410));
+  await tick();
+  assert.equal(state().connection, 'expired');
+  assert.equal(state().snapshot, null);
+  assert.equal(state().capability, null);
+  passed.push('expired_transport_clears_pairing');
+} finally {
+  stopB?.();
+  stopA?.();
+  state().clearPairing();
+}
+console.log(JSON.stringify({ passed, streams: streams.length }));
