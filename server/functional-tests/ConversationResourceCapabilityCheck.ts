@@ -3,10 +3,10 @@ import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { initDatabase } from "../src/db/index.js";
 import {
   authorizeConversationResource,
   createConversationResourceCapability,
-  initializeConversationResourceCapabilities,
   revokeConversationResourceCapability,
 } from "../src/db/conversation-resource-capabilities.js";
 
@@ -31,7 +31,7 @@ function withDatabase(check: (db: Database.Database, reopen: () => Database.Data
 }
 
 withDatabase((db, reopen) => {
-  initializeConversationResourceCapabilities(db);
+  initDatabase(db);
   const first = createConversationResourceCapability(db);
   const second = createConversationResourceCapability(db);
   if (first.resourceId === second.resourceId || first.secret === second.secret) throw new Error("resource_capability_collision");
@@ -70,7 +70,7 @@ withDatabase((db, reopen) => {
   assert.deepEqual(revokeConversationResourceCapability(db, first.resourceId, first.secret), { status: "revoked" });
   assert.deepEqual(authorizeConversationResource(db, first.resourceId, first.secret), { status: "denied" });
   const reopened = reopen();
-  initializeConversationResourceCapabilities(reopened);
+  initDatabase(reopened);
   assert.deepEqual(authorizeConversationResource(reopened, first.resourceId, first.secret), { status: "denied" });
   assert.deepEqual(authorizeConversationResource(reopened, second.resourceId, second.secret), { status: "authorized" });
 });
@@ -82,7 +82,11 @@ withDatabase(db => {
   const schemaBefore = db.prepare<[], { sql: string }>(
     "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'conversation_resource_capabilities_v1'",
   ).get()?.sql;
-  assert.throws(() => initializeConversationResourceCapabilities(db), /incompatible-conversation-resource-capability-schema/);
+  assert.throws(() => initDatabase(db), /incompatible-conversation-resource-capability-schema/);
+  assert.equal(db.prepare<[], { name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'scope_catalog_meta'").get()?.name,
+    "scope_catalog_meta");
+  assert.equal(db.prepare<[], { name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'tool_receipts_v1'").get()?.name,
+    "tool_receipts_v1");
   assert.equal(db.prepare<[], { sql: string }>(
     "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'conversation_resource_capabilities_v1'",
   ).get()?.sql, schemaBefore);
