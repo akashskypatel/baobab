@@ -53,7 +53,7 @@ export type ConversationEnrollmentReconciliationResult =
   | { kind: 'no-local-attempt' }
   | { kind: 'reserved-without-proof' }
   | { kind: 'status-unknown' }
-  | { kind: 'pending' }
+  | { kind: 'pending'; retryAvailable: boolean }
   | { kind: 'terminal-awaiting-explicit-discard'; status: 'revoked' | 'expired' }
   | { kind: 'promotion-unknown' }
   | { kind: 'promotion-conflict' };
@@ -249,7 +249,13 @@ async function reconcileConversationEnrollmentLocked(
   } catch {
     return { kind: 'status-unknown' };
   }
-  if (status === 'pending') return { kind: 'pending' };
+  if (status === 'pending') {
+    const context = currentPairingContext(conversationId);
+    return {
+      kind: 'pending',
+      retryAvailable: !!context && context.pairingId === attempt.pairingId && context.pairEpoch === attempt.pairEpoch,
+    };
+  }
   if (status === 'revoked' || status === 'expired') {
     return { kind: 'terminal-awaiting-explicit-discard', status };
   }
