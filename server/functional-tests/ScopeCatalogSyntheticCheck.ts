@@ -111,7 +111,12 @@ withDatabase((db, reopen) => {
 
   const staleMutation = renameScope(db, beforeRename.revision, child.scopeId, "Stale rename");
   assert.equal(staleMutation.status, "stale");
-  assert.equal(readScopeCatalog(db).revision, related.catalog.revision);
+  const staleParentWrite = setScopeParents(db, beforeRename.revision, child.scopeId, [parentB.scopeId]);
+  assert.equal(staleParentWrite.status, "stale");
+  const afterStaleParentWrite = readScopeCatalog(db);
+  assert.equal(afterStaleParentWrite.revision, related.catalog.revision);
+  assert.deepEqual(afterStaleParentWrite.scopes.find(scope => scope.scopeId === child.scopeId)?.parentIds,
+    [parentA.scopeId, parentB.scopeId].sort());
   const self = setScopeParents(db, related.catalog.revision, child.scopeId, [child.scopeId]);
   assert.equal(self.status, "invalid");
   if (self.status === "invalid") assert.equal(self.reason, "self-parent");
