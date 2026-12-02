@@ -13,6 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ReferenceInputPreflight.ps1')
 $script:deadline = [DateTime]::UtcNow.AddMinutes(15)
 $script:tempRoot = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP ('baobab-pi-candidate-' + [guid]::NewGuid().ToString('N'))))
 $script:tempPrefix = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
@@ -1836,8 +1837,8 @@ try {
   Assert-True (Test-Path -LiteralPath $PiPath) 'The installed Pi executable was not found.'
   Assert-True ($OutputTokens -ge 1 -and $OutputTokens -le 32) 'OutputTokens must be between 1 and 32.'
   if (-not $ControlsOnly -and -not $SyntheticStreamingOnly) {
-    Assert-True (Test-Path -LiteralPath $LlamaServerPath) 'The existing llama-server executable was not found.'
-    Assert-True (Test-Path -LiteralPath $ModelPath) 'The existing converted F16 model file was not found.'
+    Assert-UsableReferenceInputFile -InputName 'llama-server executable' -Path $LlamaServerPath
+    Assert-UsableReferenceInputFile -InputName 'converted F16 model' -Path $ModelPath
     Assert-True (Test-Path -LiteralPath $ChatTemplatePath) 'The reviewed generic base-text template was not found.'
     Assert-Equal (Get-FileHash -Algorithm SHA256 -LiteralPath $ModelPath).Hash '865C522D53F5E84C0A79B39789F43E829023F3D6DEA9D92F5DAD7451CBAC7E5A' 'The model file is not the approved converted F16 output.'
     Assert-Equal (Get-FileHash -Algorithm SHA256 -LiteralPath $ChatTemplatePath).Hash 'AD5F8CB5867ACAB6983E73AA1E4CB14272D43ECF81F8B69B32A2483FEA15C05B' 'The chat template is not the reviewed generic base-text template.'
