@@ -8,6 +8,8 @@ const MAX_CANDIDATE_BYTES = 64 * 1024;
 const MAX_CANDIDATE_DELTA_BYTES = 8 * 1024;
 const MAX_CANDIDATE_EVENTS = 1024;
 const MAX_CANDIDATE_REQUESTED_TOKENS = 256;
+const MAX_ENROLLMENT_RESPONSE_BYTES = 2 * 1024;
+const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CANDIDATE_ERROR_CODES = new Set([
   'endpoint_unavailable',
   'model_unavailable',
@@ -32,6 +34,110 @@ export class PiSessionApiError extends Error {
     super(message);
     this.name = 'PiSessionApiError';
   }
+}
+
+export interface PiConversationEnrollmentChallenge {
+  attemptId: string;
+  expiresAtMs: number;
+}
+
+export interface PiConversationEnrollmentIssueRequest {
+  attemptId: string;
+  enrollmentConsentVersion: 1;
+}
+
+export interface PiConversationResourceCredentialIssue {
+  attemptId: string;
+  resourceId: string;
+  secret: string;
+  expiresAtMs: number;
+}
+
+export type PiConversationEnrollmentActivationStatus = 'activated' | 'already-activated';
+
+function isEnrollmentRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  const actual = Object.keys(value).sort();
+  const expected = [...keys].sort();
+  return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
+}
+
+function isSafeEnrollmentExpiry(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function isCanonicalEnrollmentSecret(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value)) return false;
+  try {
+    const decoded = atob(value.replace(/-/g, '+').replace(/_/g, '/') + '=');
+    return decoded.length === 32 &&
+      btoa(decoded).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '') === value;
+  } catch {
+    return false;
+  }
+}
+
+async function enrollmentRequest(path: string, capability: string, body: unknown): Promise<unknown> {
+  let response: Response;
+  try {
+    response = await fetch(`${PI_API_URL}${path}`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', Authorization: `Bearer ${capability}`, 'Content-Type': 'application/json' },
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new PiSessionApiError('Conversation enrollment request failed.');
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new PiSessionApiError('Conversation enrollment request failed.', response.status);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new PiSessionApiError('Conversation enrollment response is invalid.', response.status);
+  const chunks: Uint8Array[] = [];
+  let responseBytes = 0;
+  let exceededLimit = false;
+  try {
+    while (true) {
+      const result = await reader.read();
+      if (result.done) break;
+      responseBytes += result.value.byteLength;
+      if (responseBytes > MAX_ENROLLMENT_RESPONSE_BYTES) {
+        exceededLimit = true;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(result.value);
+    }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    throw new PiSessionApiError('Conversation enrollment response is invalid.', response.status);
+  } finally {
+    reader.releaseLock();
+  }
+  if (exceededLimit) {
+    throw new PiSessionApiError('Conversation enrollment response is invalid.', response.status);
+  }
+  const bytes = new Uint8Array(responseBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
+  } catch {
+    throw new PiSessionApiError('Conversation enrollment response is invalid.', response.status);
+  }
+  return parsed;
 }
 
 function parseSnapshot(value: unknown): PiSessionSnapshot {
@@ -182,6 +288,65 @@ export async function cancelPiPairingCode(code: string): Promise<void> {
     body: JSON.stringify({ code }),
   });
   if (!response.ok) throw await readError(response);
+}
+
+export async function requestConversationEnrollmentChallenge(
+  capability: string,
+): Promise<PiConversationEnrollmentChallenge> {
+  const value = await enrollmentRequest('/conversation-enrollment/challenges', capability, {});
+  if (!isEnrollmentRecord(value) || !hasExactKeys(value, ['attemptId', 'expiresAtMs']) ||
+      typeof value.attemptId !== 'string' || !UUID_V4_PATTERN.test(value.attemptId) ||
+      !isSafeEnrollmentExpiry(value.expiresAtMs)) {
+    throw new PiSessionApiError('Conversation enrollment response is invalid.');
+  }
+  return { attemptId: value.attemptId, expiresAtMs: value.expiresAtMs };
+}
+
+export async function issueConversationResourceCredential(
+  capability: string,
+  confirmation: PiConversationEnrollmentIssueRequest,
+): Promise<PiConversationResourceCredentialIssue> {
+  if (!isEnrollmentRecord(confirmation) || typeof confirmation.attemptId !== 'string' ||
+      !UUID_V4_PATTERN.test(confirmation.attemptId) || confirmation.enrollmentConsentVersion !== 1) {
+    throw new PiSessionApiError('Conversation enrollment confirmation is invalid.');
+  }
+  const value = await enrollmentRequest('/conversation-enrollment/issue', capability, {
+    attemptId: confirmation.attemptId,
+    enrollmentConsentVersion: confirmation.enrollmentConsentVersion,
+  });
+  if (!isEnrollmentRecord(value) || !hasExactKeys(value, ['attemptId', 'resourceId', 'secret', 'expiresAtMs']) ||
+      value.attemptId !== confirmation.attemptId || typeof value.resourceId !== 'string' ||
+      !UUID_V4_PATTERN.test(value.resourceId) || !isCanonicalEnrollmentSecret(value.secret) ||
+      !isSafeEnrollmentExpiry(value.expiresAtMs)) {
+    throw new PiSessionApiError('Conversation enrollment response is invalid.');
+  }
+  return {
+    attemptId: value.attemptId,
+    resourceId: value.resourceId,
+    secret: value.secret,
+    expiresAtMs: value.expiresAtMs,
+  };
+}
+
+export async function activateConversationResourceCredential(
+  capability: string,
+  input: Pick<PiConversationResourceCredentialIssue, 'attemptId' | 'resourceId' | 'secret'>,
+): Promise<PiConversationEnrollmentActivationStatus> {
+  if (!isEnrollmentRecord(input) || typeof input.attemptId !== 'string' || typeof input.resourceId !== 'string' ||
+      !UUID_V4_PATTERN.test(input.attemptId) || !UUID_V4_PATTERN.test(input.resourceId) ||
+      !isCanonicalEnrollmentSecret(input.secret)) {
+    throw new PiSessionApiError('Conversation enrollment activation is invalid.');
+  }
+  const value = await enrollmentRequest('/conversation-enrollment/activate', capability, {
+    attemptId: input.attemptId,
+    resourceId: input.resourceId,
+    secret: input.secret,
+  });
+  if (!isEnrollmentRecord(value) || !hasExactKeys(value, ['status']) ||
+      (value.status !== 'activated' && value.status !== 'already-activated')) {
+    throw new PiSessionApiError('Conversation enrollment response is invalid.');
+  }
+  return value.status;
 }
 
 export async function getPiSessionSnapshot(capability: string, signal?: AbortSignal): Promise<PiSessionSnapshot | null> {
