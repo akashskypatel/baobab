@@ -31,6 +31,15 @@ export type EnrollmentAttemptPromotionResult =
   | 'credential-exists'
   | 'invalid';
 
+export type EnrollmentAttemptDiscardResult =
+  | 'discarded'
+  | 'not-terminal'
+  | 'stale-reservation'
+  | 'stale-proof'
+  | 'conversation-missing'
+  | 'credential-exists'
+  | 'invalid';
+
 function validConversationId(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
@@ -146,5 +155,32 @@ export async function promoteConversationEnrollmentAttempt(
     });
     await db.conversationEnrollmentAttempts.delete(conversationId);
     return 'promoted';
+  });
+}
+
+export async function discardConversationEnrollmentAttempt(
+  conversationId: string,
+  reservationToken: string,
+  proof?: EnrollmentProofToStore,
+  verifiedStatus?: unknown,
+): Promise<EnrollmentAttemptDiscardResult> {
+  if (!validConversationId(conversationId) || !uuidV4Pattern.test(reservationToken) ||
+      (proof !== undefined && (!validProofIdentity(proof) || !uuidV4Pattern.test(proof.resourceId) || !canonicalSecret(proof.secret)))) return 'invalid';
+  return db.transaction('rw', db.conversations, db.conversationResourceCredentials, db.conversationEnrollmentAttempts, async () => {
+    if (!await db.conversations.get(conversationId)) return 'conversation-missing';
+    if (await db.conversationResourceCredentials.get(conversationId)) return 'credential-exists';
+    const existing = await db.conversationEnrollmentAttempts.get(conversationId);
+    if (!existing || existing.reservationToken !== reservationToken) return 'stale-reservation';
+    if (existing.state === 'reserved') {
+      await db.conversationEnrollmentAttempts.delete(conversationId);
+      return 'discarded';
+    }
+    if (verifiedStatus !== 'revoked' && verifiedStatus !== 'expired') return 'not-terminal';
+    if (!proof || existing.state !== 'proof-stored' ||
+        existing.attemptId !== proof.attemptId || existing.pairingId !== proof.pairingId ||
+        existing.pairEpoch !== proof.pairEpoch || existing.resourceId !== proof.resourceId ||
+        existing.secret !== proof.secret || existing.expiresAtMs !== proof.expiresAtMs) return 'stale-proof';
+    await db.conversationEnrollmentAttempts.delete(conversationId);
+    return 'discarded';
   });
 }
