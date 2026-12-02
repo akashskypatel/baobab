@@ -616,6 +616,7 @@ export async function piSessionRoutes(fastify: FastifyInstance): Promise<void> {
     pair.bridgeLeaseExpiresAt = Date.now() + PAIR_LEASE_TTL_MS;
     pair.browserLeaseExpiresAt = Date.now() + PAIR_LEASE_TTL_MS;
     pairingByBrowserHash.set(pair.browserCapabilityHash, pair.pairingId);
+    reply.header('cache-control', 'no-store');
     return reply.send({
       capability,
       expiresAt: pair.browserCapabilityExpiresAt,

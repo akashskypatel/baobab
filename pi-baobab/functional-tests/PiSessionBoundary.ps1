@@ -201,7 +201,8 @@ function Send-Api([string]$Method, [string]$Path, [string]$Bearer = '', $Body = 
     $response = $http.SendAsync($request).GetAwaiter().GetResult()
     try {
       $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-      return @{ Status = [int]$response.StatusCode; Text = $text }
+      $cacheControl = if ($response.Headers.CacheControl) { $response.Headers.CacheControl.ToString() } else { '' }
+      return @{ Status = [int]$response.StatusCode; Text = $text; CacheControl = $cacheControl }
     } catch {
       $response.Dispose()
       throw
@@ -243,7 +244,8 @@ function Claim-Concurrently([string]$Code) {
     $results = foreach ($task in $tasks) {
       $response = $task.GetAwaiter().GetResult()
       try {
-        @{ Status = [int]$response.StatusCode; Text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+        $cacheControl = if ($response.Headers.CacheControl) { $response.Headers.CacheControl.ToString() } else { '' }
+        @{ Status = [int]$response.StatusCode; Text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult(); CacheControl = $cacheControl }
       } finally {
         $response.Dispose()
       }
@@ -354,12 +356,15 @@ function Get-ApprovedPairing([bool]$Race = $true) {
     $failures = @($claims | Where-Object Status -eq 401)
     Assert-Equal $successes.Count 1 'Exactly one simultaneous one-time code claim must succeed.'
     Assert-Equal $failures.Count 1 'The competing one-time code claim must fail.'
-    $claim = $successes[0].Text | ConvertFrom-Json -AsHashtable
+    $claimResponse = $successes[0]
+    $claim = $claimResponse.Text | ConvertFrom-Json -AsHashtable
   } else {
     $response = Send-Api 'POST' '/pairings/claim' '' @{ code = $code; consentToVisibleText = $true; consentVersion = 1 }
     Assert-Equal $response.Status 200 'The one-time code claim failed.'
+    $claimResponse = $response
     $claim = $response.Text | ConvertFrom-Json -AsHashtable
   }
+  Assert-True ($claimResponse.CacheControl -match '(^|,\s*)no-store(,|$)') 'The one-time capability response must not be stored.'
   return @{ Claim = $claim; Code = $code }
 }
 
