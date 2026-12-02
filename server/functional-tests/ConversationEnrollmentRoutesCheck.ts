@@ -135,6 +135,31 @@ async function run(): Promise<void> {
     assert.equal(authorizeConversationResource(db, issuedBody.resourceId, issuedBody.secret).status, "denied",
       "pending resource cannot pass the existing v1 authorizer");
 
+    const pendingStatus = await app.inject({
+      method: "POST",
+      url: "/api/pi/conversation-enrollment/status",
+      headers: host,
+      payload: { attemptId: issuedBody.attemptId, resourceId: issuedBody.resourceId, secret: issuedBody.secret },
+    });
+    assert.equal(pendingStatus.statusCode, 200);
+    assert.equal(pendingStatus.headers["cache-control"], "no-store");
+    assert.deepEqual(pendingStatus.json(), { status: "pending" });
+    const wrongSecretBytes = Buffer.from(issuedBody.secret, "base64url");
+    wrongSecretBytes[0] ^= 1;
+    const deniedStatus = await app.inject({
+      method: "POST",
+      url: "/api/pi/conversation-enrollment/status",
+      headers: host,
+      payload: { attemptId: issuedBody.attemptId, resourceId: issuedBody.resourceId,
+        secret: wrongSecretBytes.toString("base64url") },
+    });
+    assert.equal(deniedStatus.statusCode, 401);
+    assert.equal(deniedStatus.headers["cache-control"], "no-store");
+    assert.deepEqual(deniedStatus.json(), { error: "enrollment_status_denied" });
+    assert.equal(db.prepare<[string], { state: string }>(
+      "SELECT state FROM conversation_resource_enrollments_v1 WHERE attempt_id = ?",
+    ).get(issuedBody.attemptId)?.state, "pending", "status lookup does not mutate pending attempts");
+
     const replayIssue = await app.inject({
       method: "POST",
       url: "/api/pi/conversation-enrollment/issue",
@@ -197,6 +222,15 @@ async function run(): Promise<void> {
     assert.equal(revoked.statusCode, 204);
     assert.deepEqual(authorizeConversationResource(db, issuedBody.resourceId, issuedBody.secret), { status: "authorized" },
       "activated resource stays independent of later pair revocation");
+    const statusAfterPairRevoke = await app.inject({
+      method: "POST",
+      url: "/api/pi/conversation-enrollment/status",
+      headers: host,
+      payload: { attemptId: issuedBody.attemptId, resourceId: issuedBody.resourceId, secret: issuedBody.secret },
+    });
+    assert.equal(statusAfterPairRevoke.statusCode, 200);
+    assert.equal(statusAfterPairRevoke.headers["cache-control"], "no-store");
+    assert.deepEqual(statusAfterPairRevoke.json(), { status: "active" });
     const activationAfterRevoke = await app.inject({
       method: "POST",
       url: "/api/pi/conversation-enrollment/activate",

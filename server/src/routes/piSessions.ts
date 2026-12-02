@@ -735,6 +735,29 @@ export async function piSessionRoutes(
       if (result === 'unknown') return reply.code(503).send({ error: 'enrollment_unavailable' });
       return reply.send({ status: result });
     });
+
+    enrollmentRoutes.post('/conversation-enrollment/status', { bodyLimit: 2 * 1024 }, async (request, reply) => {
+      if (!allowRequest(requestKey(request, 'enrollment_status'), MAX_CLAIM_ATTEMPTS_PER_MINUTE)) {
+        return reply.code(429).send({ error: 'enrollment_rate_limited' });
+      }
+      const body = request.body as unknown;
+      if (!isObject(body) || !hasOnlyKeys(body, ['attemptId', 'resourceId', 'secret']) ||
+          typeof body.attemptId !== 'string' || body.attemptId.length > 36 ||
+          typeof body.resourceId !== 'string' || body.resourceId.length > 36 ||
+          typeof body.secret !== 'string' || body.secret.length > 43) {
+        return reply.code(400).send({ error: 'invalid_enrollment_status' });
+      }
+      const repository = getEnrollmentRepository();
+      if (!repository) return reply.code(503).send({ error: 'enrollment_status_unavailable' });
+      const status = repository.status({
+        attemptId: body.attemptId,
+        resourceId: body.resourceId,
+        secret: body.secret,
+      });
+      if (status === 'denied') return reply.code(401).send({ error: 'enrollment_status_denied' });
+      if (status === 'unknown') return reply.code(503).send({ error: 'enrollment_status_unavailable' });
+      return reply.send({ status });
+    });
   });
 
   fastify.post<{ Body: { code: string } }>('/pairings/cancel', { bodyLimit: 2 * 1024 }, async (request, reply) => {
