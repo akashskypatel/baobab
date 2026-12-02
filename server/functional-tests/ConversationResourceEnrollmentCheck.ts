@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -171,6 +172,51 @@ withDatabase((db, reopen) => {
   assert.equal(reopened.prepare<[], { count: number }>(
     "SELECT COUNT(*) AS count FROM conversation_resource_capabilities_v1",
   ).get()?.count, 2, "v1 row set preserves original and only activated resource");
+});
+
+withDatabase(db => {
+  initializeConversationResourceCapabilities(db);
+  initializeConversationResourceEnrollmentSchema(db);
+  let nowMs = 10_000;
+  const pair = { ...activePair, leaseExpiresAtMs: 200_000 };
+  const repository = createConversationResourceEnrollmentRepository(db, () => nowMs);
+  const activated = repository.issue({ attemptId: randomUUID(), currentPair: () => pair });
+  assert.equal(!!activated, true);
+  if (!activated) throw new Error("cap_activated_attempt_missing");
+  assert.equal(repository.activate({ attemptId: activated.attemptId, resourceId: activated.resourceId,
+    secret: activated.secret, currentPair: () => pair }), "activated");
+  assert.equal(repository.issue({ attemptId: activated.attemptId, currentPair: () => pair }) === null, true,
+    "consumed attempt ID cannot be issued again");
+
+  const pending = Array.from({ length: 8 }, () => repository.issue({ attemptId: randomUUID(), currentPair: () => pair }));
+  assert.equal(pending.every(Boolean), true, "eight unexpired pending attempts fit the cap");
+  assert.equal(db.prepare<[], { count: number }>(
+    "SELECT COUNT(*) AS count FROM conversation_resource_enrollments_v1 WHERE state = 'pending'",
+  ).get()?.count, 8);
+  const rejectedAttemptId = randomUUID();
+  assert.equal(repository.issue({ attemptId: rejectedAttemptId, currentPair: () => pair }) === null, true,
+    "ninth pending attempt is refused without returning a secret");
+  assert.equal(db.prepare<[string], { count: number }>(
+    "SELECT COUNT(*) AS count FROM conversation_resource_enrollments_v1 WHERE attempt_id = ?",
+  ).get(rejectedAttemptId)?.count ?? 0, 0, "rejected attempt creates no row");
+  assert.equal(db.prepare<[], { count: number }>(
+    "SELECT COUNT(*) AS count FROM conversation_resource_enrollments_v1 WHERE state = 'pending'",
+  ).get()?.count, 8);
+
+  const expiry = pending[0]?.expiresAtMs;
+  assert.equal(typeof expiry, "number");
+  if (typeof expiry !== "number") throw new Error("pending_expiry_missing");
+  nowMs = expiry;
+  const afterEquality = repository.issue({ attemptId: randomUUID(), currentPair: () => pair });
+  assert.equal(!!afterEquality, true, "expiry equality frees a pending slot");
+  if (!afterEquality) throw new Error("pending_capacity_not_freed");
+  assert.equal(db.prepare<[], { count: number }>(
+    "SELECT COUNT(*) AS count FROM conversation_resource_enrollments_v1 WHERE state = 'pending'",
+  ).get()?.count, 1);
+  assert.equal(db.prepare<[], { count: number }>(
+    "SELECT COUNT(*) AS count FROM conversation_resource_enrollments_v1 WHERE state = 'expired'",
+  ).get()?.count, 8);
+  assert.deepEqual(authorizeConversationResource(db, activated.resourceId, activated.secret), { status: "authorized" });
 });
 
 withDatabase((db, reopen) => {

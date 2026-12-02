@@ -18,6 +18,7 @@ export const createConversationResourceEnrollmentSchema = `
 `;
 
 const MAX_PENDING_DELIVERY_MS = 60_000;
+const MAX_PENDING_ENROLLMENTS = 8;
 const dummyVerifier = Buffer.alloc(32);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -133,6 +134,13 @@ export function createConversationResourceEnrollmentRepository(
     UPDATE conversation_resource_enrollments_v1 SET state = ?, activated_at_ms = ?
     WHERE attempt_id = ? AND state = 'pending'
   `);
+  const expirePendingBefore = db.prepare(`
+    UPDATE conversation_resource_enrollments_v1 SET state = 'expired'
+    WHERE state = 'pending' AND expires_at_ms <= ?
+  `);
+  const countPending = db.prepare<[], { count: number }>(`
+    SELECT COUNT(*) AS count FROM conversation_resource_enrollments_v1 WHERE state = 'pending'
+  `);
   const insertCapability = db.prepare(`
     INSERT INTO conversation_resource_capabilities_v1 (resource_id, secret_verifier, state)
     VALUES (?, ?, 'active')
@@ -154,6 +162,9 @@ export function createConversationResourceEnrollmentRepository(
               !Number.isSafeInteger(pair.leaseExpiresAtMs) || pair.leaseExpiresAtMs <= createdAtMs) return null;
           const expiresAtMs = Math.min(createdAtMs + MAX_PENDING_DELIVERY_MS, pair.leaseExpiresAtMs);
           if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= createdAtMs) return null;
+          expirePendingBefore.run(createdAtMs);
+          const pendingCount = countPending.get()?.count;
+          if (!Number.isSafeInteger(pendingCount) || pendingCount === undefined || pendingCount >= MAX_PENDING_ENROLLMENTS) return null;
           const resourceId = randomUUID();
           const secret = randomBytes(32).toString("base64url");
           const secretVerifier = verifierFor(Buffer.from(secret, "base64url"));
@@ -212,10 +223,7 @@ export function createConversationResourceEnrollmentRepository(
         return db.transaction(() => {
           const stamp = now();
           if (!Number.isSafeInteger(stamp) || stamp < 0) return null;
-          return db.prepare(`
-            UPDATE conversation_resource_enrollments_v1 SET state = 'expired'
-            WHERE state = 'pending' AND expires_at_ms <= ?
-          `).run(stamp).changes;
+          return expirePendingBefore.run(stamp).changes;
         }).immediate();
       } catch {
         return null;
