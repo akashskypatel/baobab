@@ -1,5 +1,6 @@
 import { evaluateDirectScopeEligibility, type DirectScopeGrantSnapshot, type ScopeDiscoveryDecision } from './evaluateDirectScopeEligibility';
 import type { ScopeCatalogSnapshot } from './resolveConversationScope';
+import { resolveConversationScope } from './resolveConversationScope';
 
 const principal = { principalId: 'principal-a' };
 const resource = { resourceId: 'resource-a', status: 'active' as const };
@@ -30,9 +31,23 @@ if (result.status !== 'eligible' || result.eligibility.resourceId !== 'resource-
     result.eligibility.revision !== 'catalog-r1' || result.eligibility.eligibleIds.join(',') !== 'child') {
   throw new Error('exact direct grant not returned');
 }
+const conversationResource = { type: 'conversation' as const, id: result.eligibility.resourceId };
+const selected = resolveConversationScope({ resource: conversationResource, catalog, eligibility: result.eligibility });
+if (selected.status !== 'resolved' || selected.binding.resolution !== 'selected' || selected.binding.scopeId !== 'child' ||
+    selected.binding.parentIds?.join(',') !== 'parent') throw new Error('direct grant composition selected incorrectly');
+if (result.eligibility.eligibleIds.includes('parent') || result.eligibility.eligibleIds.includes('sibling')) {
+  throw new Error('derived parent or sibling entered eligibility');
+}
 
 const empty = evaluateDirectScopeEligibility({ ...input, grants: { ...grants, scopeIds: [] } });
 if (empty.status !== 'eligible' || empty.eligibility.eligibleIds.length !== 0) throw new Error('valid empty grants not preserved');
+const unassigned = resolveConversationScope({ resource: conversationResource, catalog, eligibility: empty.eligibility });
+if (unassigned.status !== 'resolved' || unassigned.binding.resolution !== 'unassigned' || unassigned.binding.scopeId !== null) {
+  throw new Error('eligible empty grants must remain unassigned');
+}
+const replayed = resolveConversationScope({ resource: { type: 'conversation', id: 'different-local-conversation' }, catalog,
+  eligibility: result.eligibility });
+if (replayed.status !== 'invalid') throw new Error('eligibility replayed across conversation resources');
 
 const cases = [
   ['resource mismatch', { ...input, grants: { ...grants, resourceId: 'resource-b' } }, 'denied'],
@@ -54,5 +69,4 @@ for (const [name, candidate, expected] of cases) {
   const actual = statusOf(candidate);
   if (actual !== expected) throw new Error(`${name}: expected ${expected}, got ${actual}`);
 }
-
 console.log(`${cases.length + 2} direct eligibility fixtures passed`);
