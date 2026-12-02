@@ -17,6 +17,45 @@ export const createToolReceiptSchema = `
   )
 `;
 
+function normalizeReceiptSchema(sql: string): string {
+  let normalized = "";
+  let outside = "";
+  let quoted = false;
+  for (let index = 0; index < sql.length; index += 1) {
+    const character = sql[index];
+    if (character === "'") {
+      if (quoted && sql[index + 1] === "'") {
+        normalized += "''";
+        index += 1;
+      } else {
+        normalized += outside.replace(/\bif\s+not\s+exists\b/gi, "").replace(/\s+/g, " ").toLowerCase();
+        outside = "";
+        normalized += character;
+        quoted = !quoted;
+      }
+    } else if (quoted) {
+      normalized += character;
+    } else {
+      outside += character;
+    }
+  }
+  normalized += outside.replace(/\bif\s+not\s+exists\b/gi, "").replace(/\s+/g, " ").toLowerCase();
+  return normalized.trim().replace(/;$/, "").trim();
+}
+
+export function initializeToolReceiptSchema(db: Database.Database): ToolReceiptStore {
+  return db.transaction(() => {
+    db.exec(createToolReceiptSchema);
+    const existing = db.prepare<[string], { sql: string | null }>(
+      "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
+    ).get("tool_receipts_v1");
+    if (!existing?.sql || normalizeReceiptSchema(existing.sql) !== normalizeReceiptSchema(createToolReceiptSchema)) {
+      throw new Error("incompatible-tool-receipts-v1-schema");
+    }
+    return openToolReceiptStore(db);
+  }).immediate();
+}
+
 export function openToolReceiptStore(db: Database.Database): ToolReceiptStore {
   if (db.memory || db.readonly) throw new Error("durable-writable-receipt-db-required");
   const claim = db.prepare(`

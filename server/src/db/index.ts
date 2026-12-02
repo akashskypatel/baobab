@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { getDatabasePath } from '../services/storage.js';
+import { initializeToolReceiptSchema } from './tool-receipts.js';
 
 let _db: Database.Database | null = null;
 
@@ -11,9 +12,7 @@ export function getDb(): Database.Database {
   return _db;
 }
 
-export function initDatabase(): void {
-  const db = getDb();
-
+export function initDatabase(db: Database.Database = getDb()): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS project_files (
       id TEXT PRIMARY KEY,
@@ -43,4 +42,6 @@ export function initDatabase(): void {
   if (!colNames.has('extracted_text')) {
     db.exec('ALTER TABLE project_files ADD COLUMN extracted_text TEXT');
   }
+
+  initializeToolReceiptSchema(db);
 }
