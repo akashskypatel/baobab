@@ -262,6 +262,19 @@ withDatabase((db, reopen) => {
 });
 
 withDatabase(db => {
+  db.exec(`CREATE TABLE project_files (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    storage_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`);
+  db.prepare(`INSERT INTO project_files
+    (id, project_id, filename, mime_type, size_bytes, storage_path, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run("legacy-file", "legacy-project", "legacy.txt", "text/plain", 4, "legacy.txt", 1);
   initializeConversationResourceCapabilities(db);
   const legacy = createConversationResourceCapability(db);
   db.exec("CREATE TABLE conversation_resource_enrollments_v1 (attempt_id TEXT PRIMARY KEY, old_value TEXT NOT NULL)");
@@ -271,6 +284,12 @@ withDatabase(db => {
     "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'conversation_resource_enrollments_v1'",
   ).get()?.sql;
   assert.throws(() => initDatabase(db), /incompatible-conversation-resource-enrollment-v1-schema/);
+  assert.equal((db.pragma("table_info(project_files)") as Array<{ name: string }>)
+    .some(column => column.name === "extracted_text"), true,
+  "earlier project_files column migration commits before incompatible enrollment initialization");
+  assert.equal(db.prepare<[string], { project_id: string; filename: string }>(
+    "SELECT project_id, filename FROM project_files WHERE id = ?",
+  ).get("legacy-file")?.filename, "legacy.txt", "legacy project file survives later initializer failure");
   assert.equal(db.prepare<[], { name: string }>(
     "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'tool_receipts_v1'",
   ).get()?.name, "tool_receipts_v1", "earlier receipt initialization commits independently");
