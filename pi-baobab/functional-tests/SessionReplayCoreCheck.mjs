@@ -154,4 +154,50 @@ try {
   stopA?.();
   state().clearPairing();
 }
-console.log(JSON.stringify({ passed, streams: streams.length }));
+
+const retryDelays = [];
+const retryRef = { current: 0 };
+const retryControllerRef = { current: null };
+const retryPair = { ...claim, pairingId: 'C', pairEpoch: 'E3', capability: 'retry-fixture' };
+let retryWaitResolve;
+let retryStarted = 0;
+const startRetry = () => startReplay(
+  state().capability, state().pairingId, usePiSessionStore, retryRef, retryControllerRef, { current: true },
+  state().setConnection, state().setSnapshot, state().clearPairing,
+  (_capability, signal) => {
+    retryStarted += 1;
+    return Promise.reject(new Error('synthetic_transport_failure'));
+  }, SyntheticApiError, (delay, signal) => new Promise((resolve, reject) => {
+    retryDelays.push(delay);
+    retryWaitResolve = resolve;
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    retryWaitResolve = () => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+  }), () => {},
+);
+let stopRetry;
+try {
+  state().setPairing(retryPair);
+  stopRetry = startRetry();
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  for (const expectedDelay of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000]) {
+    await flush();
+    assert.equal(retryDelays.at(-1), expectedDelay);
+    retryWaitResolve();
+  }
+  await flush();
+  assert.deepEqual(retryDelays, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+  const startsBeforeAbort = retryStarted;
+  assert.equal(startsBeforeAbort, retryDelays.length);
+  stopRetry();
+  await flush();
+  assert.equal(retryStarted, startsBeforeAbort, 'abort during capped wait prevents another attempt');
+  passed.push('retry_backoff_caps_and_abort_stops_next_attempt');
+} finally {
+  stopRetry?.();
+  state().clearPairing();
+}
+console.log(JSON.stringify({ passed, streams: streams.length, retryStreams: retryStarted }));
