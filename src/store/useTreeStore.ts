@@ -193,8 +193,11 @@ export const useTreeStore = create<TreeState>((set, get) => ({
   },
 
   deleteConversation: async (id: string) => {
-    await db.nodes.where('conversationId').equals(id).delete();
-    await db.conversations.delete(id);
+    await db.transaction('rw', db.nodes, db.conversations, db.conversationResourceCredentials, async () => {
+      await db.nodes.where('conversationId').equals(id).delete();
+      await db.conversationResourceCredentials.delete(id);
+      await db.conversations.delete(id);
+    });
 
     set((state) => {
       const conversations = state.conversations.filter((c) => c.id !== id);

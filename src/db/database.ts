@@ -1,6 +1,12 @@
 import Dexie, { type Table } from 'dexie';
 import type { TreeNode, Conversation, AppSettings, Project, LocalProjectFile, ResearchRun } from '../types';
 
+export interface ConversationResourceCredential {
+  conversationId: string;
+  resourceId: string;
+  secret: string;
+}
+
 export class BaobabDB extends Dexie {
   conversations!: Table<Conversation, string>;
   nodes!: Table<TreeNode, string>;
@@ -8,6 +14,7 @@ export class BaobabDB extends Dexie {
   projects!: Table<Project, string>;
   projectFiles!: Table<LocalProjectFile, string>;
   researchRuns!: Table<ResearchRun, string>;
+  conversationResourceCredentials!: Table<ConversationResourceCredential, string>;
 
   constructor() {
     super('baobab');
@@ -136,6 +143,9 @@ export class BaobabDB extends Dexie {
           }
         }
       });
+    });
+    this.version(12).stores({
+      conversationResourceCredentials: 'conversationId',
     });
   }
 }
