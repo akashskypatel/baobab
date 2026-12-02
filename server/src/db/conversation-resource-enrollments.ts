@@ -41,6 +41,13 @@ export type ConversationResourceEnrollmentActivation =
   | "already-activated"
   | "denied"
   | "unknown";
+export type ConversationResourceEnrollmentStatus =
+  | "pending"
+  | "active"
+  | "revoked"
+  | "expired"
+  | "denied"
+  | "unknown";
 
 type EnrollmentRow = {
   attempt_id: string;
@@ -212,6 +219,40 @@ export function createConversationResourceEnrollmentRepository(
           if (activationChanges !== 1) throw new Error("conversation-resource-enrollment-activation-failed");
           return "activated" as const;
         }).immediate();
+      } catch {
+        return "unknown";
+      }
+    },
+
+    status(input: unknown): ConversationResourceEnrollmentStatus {
+      try {
+        if (!input || typeof input !== "object" || Array.isArray(input) ||
+            Object.keys(input).sort().join("|") !== "attemptId|resourceId|secret") return "denied";
+        const proof = input as { attemptId?: unknown; resourceId?: unknown; secret?: unknown };
+        if (typeof proof.attemptId !== "string" || !uuidPattern.test(proof.attemptId) ||
+            typeof proof.resourceId !== "string" || !uuidPattern.test(proof.resourceId)) return "denied";
+        return db.transaction((): ConversationResourceEnrollmentStatus => {
+          const enrollment = findEnrollment.get(proof.attemptId as string);
+          if (!enrollment || enrollment.resource_id !== proof.resourceId || !matchesSecret(enrollment, proof.secret)) {
+            return "denied";
+          }
+          if (enrollment.state === "pending") {
+            const stamp = now();
+            if (!Number.isSafeInteger(stamp) || stamp < 0 || stamp < enrollment.created_at_ms) return "unknown";
+            return enrollment.expires_at_ms <= stamp ? "expired" : "pending";
+          }
+          if (enrollment.state === "revoked") return "revoked";
+          if (enrollment.state === "expired") return "expired";
+          const capability = findCapability.get(enrollment.resource_id);
+          const validVerifiers = Buffer.isBuffer(enrollment.secret_verifier) && enrollment.secret_verifier.length === 32 &&
+            Buffer.isBuffer(capability?.secret_verifier) && capability.secret_verifier.length === 32;
+          if (!capability || !validVerifiers || !timingSafeEqual(enrollment.secret_verifier, capability.secret_verifier)) {
+            return "unknown";
+          }
+          if (capability.state === "active") return "active";
+          if (capability.state === "revoked") return "revoked";
+          return "unknown";
+        }).deferred();
       } catch {
         return "unknown";
       }

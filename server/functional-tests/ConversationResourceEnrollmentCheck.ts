@@ -70,6 +70,10 @@ withDatabase((db, reopen) => {
   assert.equal(Buffer.isBuffer(verifier), true);
   assert.equal(verifier?.length, 32);
   assert.equal(verifier?.toString("base64url") === pending.secret, false, "raw secret is not persisted");
+  assert.equal(repository.status({ attemptId, resourceId: pending.resourceId, secret: pending.secret }), "pending");
+  assert.equal(repository.status({ attemptId, resourceId: pending.resourceId, secret: "wrong" }), "denied");
+  assert.equal(repository.status({ attemptId, resourceId: pending.resourceId, secret: legacy.secret }), "denied");
+  assert.equal(repository.status({ attemptId, resourceId: pending.resourceId, secret: pending.secret, pairingId: pair.pairingId }), "denied");
   assert.equal(repository.activate({ attemptId, resourceId: pending.resourceId, secret: "wrong", currentPair: () => pair }), "denied");
   assert.equal(db.prepare<[string], { state: string }>(
     "SELECT state FROM conversation_resource_enrollments_v1 WHERE attempt_id = ?",
@@ -100,8 +104,10 @@ withDatabase((db, reopen) => {
 
   assert.equal(repository.activate({ attemptId, resourceId: pending.resourceId, secret: pending.secret, currentPair: () => pair }), "activated");
   assert.deepEqual(authorizeConversationResource(db, pending.resourceId, pending.secret), { status: "authorized" });
+  assert.equal(repository.status({ attemptId, resourceId: pending.resourceId, secret: pending.secret }), "active");
   assert.equal(repository.activate({ attemptId, resourceId: pending.resourceId, secret: pending.secret, currentPair: () => pair }), "already-activated");
   assert.deepEqual(revokeConversationResourceCapability(db, pending.resourceId, pending.secret), { status: "revoked" });
+  assert.equal(repository.status({ attemptId, resourceId: pending.resourceId, secret: pending.secret }), "revoked");
   assert.equal(repository.activate({ attemptId, resourceId: pending.resourceId, secret: pending.secret, currentPair: () => pair }), "denied");
 
   const revokedAttemptId = "20000000-0000-4000-8000-000000000002";
@@ -125,6 +131,13 @@ withDatabase((db, reopen) => {
   if (!expiring) throw new Error("expiry_fixture_pending_missing");
   assert.equal(expiring.expiresAtMs, pair.leaseExpiresAtMs, "pending expiry is capped by the earlier pair lease");
   nowMs = expiring.expiresAtMs;
+  const v2StateBeforeStatus = db.prepare<[string], { state: string }>(
+    "SELECT state FROM conversation_resource_enrollments_v1 WHERE attempt_id = ?",
+  ).get(expiringAttemptId)?.state;
+  assert.equal(repository.status({ attemptId: expiringAttemptId, resourceId: expiring.resourceId, secret: expiring.secret }), "expired");
+  assert.equal(db.prepare<[string], { state: string }>(
+    "SELECT state FROM conversation_resource_enrollments_v1 WHERE attempt_id = ?",
+  ).get(expiringAttemptId)?.state, v2StateBeforeStatus, "expiry status read does not mutate the attempt");
   assert.equal(repository.activate({ attemptId: expiringAttemptId, resourceId: expiring.resourceId,
     secret: expiring.secret, currentPair: () => pair }), "denied", "expiry equality is rejected");
   assert.equal(db.prepare<[string], { state: string }>(
