@@ -118,6 +118,12 @@ The binding validator fixture passed 11 cases and the conversation resolver fixt
 
 Neither evidence set verifies live identity authentication, policy eligibility production, permission decisions, UI behavior, production persistence wiring, or training use. No requirement status is promoted by these checks.
 
+## Direct-grant evaluator source slice
+
+At source commit `9fcc70403471cc72321241f88fdb46702c625194`, `src/types/evaluateDirectScopeEligibility.ts` provides a pure evaluator over caller-supplied verified-principal, active enrolled-resource, catalog, policy-revision, discovery-decision, and direct-grant facts. Its synthetic fixture reported 14 passing cases, and a strict app `tsc --project /app/tsconfig.app.json --noEmit` check exited 0 in the pinned offline app image. This evidence covers only the evaluator's supplied inputs and output decisions.
+
+The local conversation ID, Pi pairing, and enrolled-resource bearer capability do not identify a human principal and do not grant scope access. Production use remains blocked on an independently authenticated principal source, an authoritative direct-grant source bound to that principal/resource and current catalog/policy revisions, and a separate operation-specific authorization check immediately before use. Parent relationships never grant eligibility in this direct-grant slice. No live authentication, grant production, operation authorization, UI, or training integration was exercised. The combined enrollment browser/API evidence below remains synthetic evidence for resource enrollment only, not principal identity or scope eligibility. No SCP or SEC requirement status is promoted.
+
 ## Local conversation credential storage
 
 The browser now has a dedicated Dexie v12 `conversationResourceCredentials` table, keyed only by the exact local conversation ID. It stores `resourceId` and `secret` separately from the `Conversation` record and has no secondary index. The helper writes only the explicit `conversationId`, `resourceId`, and `secret` fields; add refuses a missing conversation or an existing row rather than overwriting it. `deleteConversation` removes nodes, conversation and credential in one transaction. This is local credential deletion, not server revocation. The actual import action remaps the local ID and does not copy the credential; `projectId` remains an independent project association.
