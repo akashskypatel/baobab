@@ -28,9 +28,35 @@ The pinned `@earendil-works/pi-coding-agent` 1.6.1 public `ExtensionContext.getA
 
 Future authenticated per-action confirmation wiring, authoritative scope/eligibility production, public registry freshness, pair-route revocation hooks, and live tool dispatch remain separate integration work. The synthetic fixture does not test an actual browser confirmation, live Pi registry, server route, or external effect.
 
+## Conversation resource capability source slice
+
+`server/src/db/conversation-resource-capabilities.ts` is a standalone explicit SQLite initializer/repository; it is not called from production startup and no route/client storage is wired. `createConversationResourceCapability()` creates a new server UUID and a cryptographically random 32-byte base64url secret, returning the secret once. The row stores only a 32-byte SHA-256 verifier. `authorizeConversationResource()` and `revokeConversationResourceCapability()` require both the exact server resource ID and its secret. Malformed, missing, wrong-resource, wrong-secret and revoked proofs produce the same `denied` outcome; comparisons use fixed-size buffers and `timingSafeEqual`. Revoke denies when called inside an existing transaction because a nested SQLite savepoint could otherwise report success before the outer commit. Top-level revocation commits and survives reopening. No listing or secret recovery API exists.
+
+The verifier proves possession for one resource only. It does not authenticate a named person, establish conversation ownership, or grant scope membership. Do not use Dexie `Conversation.id`, `Conversation.projectId`, or Pi pairing IDs as resource authorization. The fixture generates test credentials in memory and emits only fixed status results; it does not contact production data or log secrets.
+
+### Deferred enrollment and integration
+
+- **Pair or other approved enrollment — owner:** server identity/access integration. **Unblock condition:** an authenticated or explicitly paired human action can enroll the current server resource and securely deliver its one-time capability.
+- **Local capability storage — owner:** browser persistence/security integration. **Unblock condition:** store the secret only in local-only state excluded from exports, logs and sync; never put it in conversation content.
+- **Import/clone and recovery — owner:** conversation lifecycle/security integration. **Unblock condition:** imports receive a fresh server resource and capability; rotation/recovery revokes old proofs before issuing replacement.
+- **Scope association — owner:** scope catalog plus scope-policy. **Unblock condition:** bind the authenticated resource to the exact current catalog revision and policy-produced eligibility; capability possession alone is insufficient.
+- **Named actor identity and tool approval — owner:** authentication and tool-authority integration. **Unblock condition:** a separate actor/principal and explicit per-action approval are supplied; this resource capability alone grants no action.
+
 ### Held temporary-DB verification commands
 
-These commands are proposals for Main review, not executed checks. Before each run, verify the pinned image is present and the exact container name and task label are absent; verify exact absence again afterward. Use Git Bash on the Docker host, cwd `D:/Projects/baobab`, no network, read-only source mounts, and a 60-second outer cap. The tests use only temporary SQLite files under container `/tmp`.
+These commands were each executed once under the 60-second cap after pinned-image and exact-name/label preflight. Both temporary containers were absent by exact name and label afterward. The fixture exited 0 with stdout `PASS ConversationResourceCapabilityCheck`, empty stderr and no timeout. The strict source-only typecheck exited 0 with empty stdout/stderr and no timeout (`--skipLibCheck`). No production DB/API, user data or dispatch was used. The preflight/result contained no credential values.
+
+Capability fixture:
+
+```bash
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker --context desktop-linux run --rm --pull=never --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --name AGENT_conversation_resource_capability_check --label com.baobab.task=AGENT_CONVERSATION_RESOURCE_CAPABILITY_CHECK --env TSX_DISABLE_CACHE=1 --mount "type=bind,source=C:/Users/Akash/.traycer/worktrees/akashskypatel__baobab/parallel-tool-authorization/server/src,target=/app/src,readonly" --mount "type=bind,source=C:/Users/Akash/.traycer/worktrees/akashskypatel__baobab/parallel-tool-authorization/server/functional-tests,target=/app/functional-tests,readonly" --workdir /app sha256:df80d46f3265a07506236060468312b85f32da29994f6f57a59fbbadbc438ed2 node /app/node_modules/tsx/dist/cli.mjs /app/functional-tests/ConversationResourceCapabilityCheck.ts
+```
+
+Capability source-only typecheck:
+
+```bash
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker --context desktop-linux run --rm --pull=never --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --name AGENT_conversation_resource_capability_tsc --label com.baobab.task=AGENT_CONVERSATION_RESOURCE_CAPABILITY_TSC --mount "type=bind,source=C:/Users/Akash/.traycer/worktrees/akashskypatel__baobab/parallel-tool-authorization/server/src,target=/app/src,readonly" --mount "type=bind,source=C:/Users/Akash/.traycer/worktrees/akashskypatel__baobab/parallel-tool-authorization/server/functional-tests,target=/app/functional-tests,readonly" --workdir /app sha256:df80d46f3265a07506236060468312b85f32da29994f6f57a59fbbadbc438ed2 /app/node_modules/.bin/tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler --esModuleInterop --skipLibCheck --types node --typeRoots /app/node_modules/@types /app/functional-tests/ConversationResourceCapabilityCheck.ts /app/src/db/conversation-resource-capabilities.ts
+```
 
 Approval authority and startup fixtures:
 
