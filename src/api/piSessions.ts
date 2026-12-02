@@ -62,6 +62,11 @@ export interface PiConversationEnrollmentStatusProof {
   secret: string;
 }
 
+export interface PiConversationResourceRevocationProof {
+  resourceId: string;
+  secret: string;
+}
+
 function isEnrollmentRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -376,6 +381,23 @@ export async function getConversationEnrollmentStatus(
     throw new PiSessionApiError('Conversation enrollment response is invalid.');
   }
   return value.status;
+}
+
+export async function revokeConversationResourceCredential(
+  proof: PiConversationResourceRevocationProof,
+): Promise<'revoked'> {
+  if (!isEnrollmentRecord(proof) || typeof proof.resourceId !== 'string' ||
+      !UUID_V4_PATTERN.test(proof.resourceId) || !isCanonicalEnrollmentSecret(proof.secret)) {
+    throw new PiSessionApiError('Conversation resource revocation proof is invalid.');
+  }
+  const value = await enrollmentRequest('/conversation-enrollment/revoke', {
+    resourceId: proof.resourceId,
+    secret: proof.secret,
+  });
+  if (!isEnrollmentRecord(value) || !hasExactKeys(value, ['status']) || value.status !== 'revoked') {
+    throw new PiSessionApiError('Conversation enrollment response is invalid.');
+  }
+  return 'revoked';
 }
 
 export async function getPiSessionSnapshot(capability: string, signal?: AbortSignal): Promise<PiSessionSnapshot | null> {

@@ -7,8 +7,10 @@ import {
   issueConversationResourceCredential,
   PiSessionApiError,
   requestConversationEnrollmentChallenge,
+  revokeConversationResourceCredential,
   type PiConversationEnrollmentStatusProof,
   type PiConversationEnrollmentIssueRequest,
+  type PiConversationResourceRevocationProof,
 } from '../../src/api/piSessions.js';
 
 type CapturedRequest = {
@@ -188,6 +190,41 @@ async function run(): Promise<void> {
     await safeFailure(() => getConversationEnrollmentStatus(statusProof),
       'Conversation enrollment response is invalid.');
     assert.equal(calls.length, 16, 'invalid status is rejected once');
+
+    const revocationProof = { resourceId, secret, conversationId: 'not-authority' } as
+      PiConversationResourceRevocationProof & { conversationId: string };
+    queueJson({ status: 'revoked' });
+    assert.equal(await revokeConversationResourceCredential(revocationProof), 'revoked');
+    assert.equal(calls.length, 17, 'resource revoke request is sent once');
+    assert.equal(calls[16].url === `${BACKEND_URL}/api/pi/conversation-enrollment/revoke`, true);
+    assert.equal(calls[16].method === 'POST', true);
+    assert.equal(calls[16].authorization, null, 'resource proof uses no bearer header');
+    assert.equal(calls[16].credentials === 'omit', true);
+    assert.equal(calls[16].cache === 'no-store', true);
+    assert.equal(calls[16].redirect === 'error', true);
+    assert.equal(JSON.stringify(calls[16].body) === JSON.stringify({ resourceId, secret }), true,
+      'only the resource proof is sent');
+
+    await safeFailure(() => revokeConversationResourceCredential({ resourceId, secret: 'invalid' }),
+      'Conversation resource revocation proof is invalid.');
+    assert.equal(calls.length, 17, 'invalid local proof sends no request');
+
+    queueJson({ status: 'revoked', resourceId });
+    await safeFailure(() => revokeConversationResourceCredential({ resourceId, secret }),
+      'Conversation enrollment response is invalid.');
+    assert.equal(calls.length, 18, 'extra response fields are rejected once');
+
+    queueJson({ status: 'active' });
+    await safeFailure(() => revokeConversationResourceCredential({ resourceId, secret }),
+      'Conversation enrollment response is invalid.');
+    assert.equal(calls.length, 19, 'wrong response status is rejected once');
+
+    const revokeMarker = 'SYNTHETIC_REVOKE_ERROR_MUST_NOT_ESCAPE';
+    queueJson({ error: revokeMarker }, 401);
+    await safeFailure(() => revokeConversationResourceCredential({ resourceId, secret }),
+      'Conversation enrollment request failed.', 401, revokeMarker);
+    assert.equal(calls.length, 20, 'revoke error is not retried');
+    assert.equal(calls[19].authorization, null, 'revoke error request has no bearer header');
     assert.equal(responses.length, 0, 'all mocked responses were consumed');
   } finally {
     globalThis.fetch = originalFetch;
