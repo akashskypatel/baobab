@@ -1006,8 +1006,10 @@ export const useTreeStore = create<TreeState>((set, get) => ({
     };
 
     // Write to Dexie
-    await db.conversations.add(newConv);
-    await db.nodes.bulkAdd([rootNode, ...newNodes]);
+    await db.transaction('rw', db.conversations, db.nodes, async () => {
+      await db.conversations.add(newConv);
+      await db.nodes.bulkAdd([rootNode, ...newNodes]);
+    });
 
     // Update store
     set((state) => ({
