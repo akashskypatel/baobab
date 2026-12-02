@@ -9,7 +9,8 @@ param(
   [ValidateRange(1, 32)][int]$OutputTokens = 32,
   [switch]$KeepTemporaryFiles,
   [switch]$ControlsOnly,
-  [switch]$SyntheticStreamingOnly
+  [switch]$SyntheticStreamingOnly,
+  [switch]$PartialOutputFailureOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,6 +52,7 @@ $script:clientHeartbeatDueAt = [DateTime]::MaxValue
 $script:freeMemoryBytes = 0L
 $script:controlsOnly = [bool]$ControlsOnly
 $script:syntheticStreamingOnly = [bool]$SyntheticStreamingOnly
+$script:partialOutputFailureOnly = [bool]$PartialOutputFailureOnly
 $script:rateLimitWindowSeconds = 60
 $script:rateLimitSafetyMarginSeconds = 2
 
@@ -76,6 +78,7 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
     private int templateCount;
     private int streamingRequestCount;
     private int rejectedStreamCount;
+    private int providerErrorStreamCount;
     private int abortedStreamCount;
     private int completedStreamCount;
     private int streamFailureCount;
@@ -97,6 +100,7 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
     public int TemplateCount { get { return Interlocked.CompareExchange(ref templateCount, 0, 0); } }
     public int StreamingRequestCount { get { return Interlocked.CompareExchange(ref streamingRequestCount, 0, 0); } }
     public int RejectedStreamCount { get { return Interlocked.CompareExchange(ref rejectedStreamCount, 0, 0); } }
+    public int ProviderErrorStreamCount { get { return Interlocked.CompareExchange(ref providerErrorStreamCount, 0, 0); } }
     public int AbortedStreamCount { get { return Interlocked.CompareExchange(ref abortedStreamCount, 0, 0); } }
     public int CompletedStreamCount { get { return Interlocked.CompareExchange(ref completedStreamCount, 0, 0); } }
     public int StreamFailureCount { get { return Interlocked.CompareExchange(ref streamFailureCount, 0, 0); } }
@@ -156,7 +160,7 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
             Redirect(context);
             return;
         }
-        if ((mode == "stream" || mode == "branch-failure" || mode == "stall") && path == "/v1/chat/completions")
+        if ((mode == "stream" || mode == "branch-failure" || mode == "branch-partial-failure" || mode == "stall") && path == "/v1/chat/completions")
         {
             StreamCompletion(context);
             return;
@@ -248,6 +252,13 @@ public sealed class AgentBaobabLoopbackFixture : IDisposable
         context.Response.KeepAlive = true;
         try
         {
+            if (mode == "branch-partial-failure" && requestNumber == 1)
+            {
+                WriteStreamFrame(context, "{\"id\":\"agent-synthetic\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"" + modelId + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial-A\"},\"finish_reason\":null}]}");
+                WriteStreamFrame(context, "{\"id\":\"agent-synthetic\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"" + modelId + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}");
+                Interlocked.Increment(ref providerErrorStreamCount);
+                return;
+            }
             if (mode == "stall")
             {
                 while (!stopping)
@@ -367,8 +378,8 @@ function New-RunnerResultRecord([string]$Status, [string]$Phase, [string]$Primar
     temporaryRoot = $script:tempRoot
     freePhysicalMemoryBytes = $script:freeMemoryBytes
     claimRevokedBeforeCleanup = $script:claimRevoked
-    executionMode = if ($script:controlsOnly) { 'controls-only synthetic state; no model server' } elseif ($script:syntheticStreamingOnly) { 'synthetic streaming scenarios; no model server' } else { 'bounded F16 candidate run' }
-    serverProfile = if ($script:controlsOnly -or $script:syntheticStreamingOnly) { 'not used' } else { 'CPU-only, one slot, context 512, output at most 32 tokens' }
+    executionMode = if ($script:controlsOnly) { 'controls-only synthetic state; no model server' } elseif ($script:syntheticStreamingOnly) { 'synthetic streaming scenarios; no model server' } elseif ($script:partialOutputFailureOnly) { 'single partial-output failure scenario; no model server' } else { 'bounded F16 candidate run' }
+    serverProfile = if ($script:controlsOnly -or $script:syntheticStreamingOnly -or $script:partialOutputFailureOnly) { 'not used' } else { 'CPU-only, one slot, context 512, output at most 32 tokens' }
     ownedProcesses = $script:owned.ToArray()
     runnerEvents = $script:runnerEvents.ToArray()
     apiRequestDiagnostics = $script:apiRequestDiagnostics.ToArray()
@@ -1247,6 +1258,49 @@ function Test-SyntheticCandidateFailureSibling([int]$Generation) {
   }
 }
 
+function Test-SyntheticPartialOutputProviderFailure([int]$Generation) {
+  $script:phase = 'synthetic-partial-output-terminal-failure'
+  $fixture = Start-LoopbackStreamingFixture 'branch-partial-failure'
+  $stream = $null
+  try {
+    $stream = Open-Sse $script:claim.capability
+    Invoke-PiPrompt "/baobab candidate $($fixture.Endpoint) $ModelId $OutputTokens"
+    $pending = Read-Generation $stream $Generation '' 0
+    $setId = $pending.setId
+    $branchId = $pending.branchId
+    Assert-Equal $pending.state 'pending' 'The partial-failure branch did not start pending.'
+
+    $partial = Read-FirstCandidateDelta $stream $Generation $branchId 0 -SetId $setId
+    Assert-Equal $partial.state 'streaming' 'The fixture did not publish its initial partial output.'
+    Assert-Equal $partial.delta 'partial-A' 'The fixture partial output changed.'
+    Assert-Equal $partial.branchSequence 1 'The partial output sequence was not contiguous.'
+
+    $terminal = Read-Generation $stream $Generation $branchId 0 -SetId $setId
+    Assert-Equal $terminal.state 'error' 'The provider error did not terminalize the partial branch.'
+    Assert-Equal $terminal.errorCode 'provider_error' 'The partial branch failure code was incorrect.'
+    Assert-Equal $terminal.branchSequence 2 'The failure terminal sequence was not contiguous.'
+    Assert-Equal $terminal.branchId $branchId 'The failure terminal changed branch identity.'
+
+    $replay = Invoke-PiCandidateCompletionBarrier $setId $Generation $branchId 0 'error' -ReturnEvent
+    Assert-True $replay.replay 'The terminal failure did not produce a replay record.'
+    Assert-Equal $replay.branchId $branchId 'The replay changed branch identity.'
+    Assert-Equal $replay.branchIndex 0 'The replay changed branch order.'
+    Assert-Equal $replay.branchSequence 2 'The replay changed terminal sequence.'
+    Assert-Equal $replay.state 'error' 'The replay changed the terminal failure state.'
+    Assert-Equal $replay.errorCode 'provider_error' 'The replay changed the failure code.'
+    Assert-Equal $replay.text 'partial-A' 'The terminal replay did not preserve partial output.'
+
+    Assert-Equal $fixture.Server.StreamingRequestCount 1 'The partial failure fixture opened an unexpected provider request.'
+    Assert-Equal $fixture.Server.ProviderErrorStreamCount 1 'The fixture did not emit exactly one streamed provider error.'
+    Assert-Equal $fixture.Server.CompletedStreamCount 0 'The partial-failure branch completed normally.'
+    Assert-Equal $fixture.Server.StreamFailureCount 0 'The partial failure fixture had an unexpected server error.'
+    Add-RunnerEvent 'synthetic_provider_fixture' -State 'error' -Outcome 'one_delta_then_provider_error_partial_replayed' -Generation $Generation -Sequence $replay.branchSequence -Replay $true -BranchIndex 0
+  } finally {
+    if ($stream) { Close-Sse $stream }
+    Stop-LoopbackStreamingFixture $fixture
+  }
+}
+
 function Test-SyntheticCandidateSetStop([int]$Generation) {
   $script:phase = 'synthetic-whole-set-stop'
   $fixture = Start-LoopbackStreamingFixture
@@ -1827,7 +1881,11 @@ function Test-UnavailableEndpoint([int]$Generation) {
 
 try {
   $script:phase = 'preflight'
-  if ($ControlsOnly -and $SyntheticStreamingOnly) { throw 'ControlsOnly and SyntheticStreamingOnly are mutually exclusive.' }
+  $selectedModeCount = 0
+  foreach ($modeEnabled in @($ControlsOnly, $SyntheticStreamingOnly, $PartialOutputFailureOnly)) {
+    if ($modeEnabled) { $selectedModeCount++ }
+  }
+  if ($selectedModeCount -gt 1) { throw 'ControlsOnly, SyntheticStreamingOnly, and PartialOutputFailureOnly are mutually exclusive.' }
   New-Item -ItemType Directory -Force -Path $script:tempRoot,$script:configDir,$script:sessionDir,$script:projectDir,$script:evidenceDir | Out-Null
   Assert-True ($script:tempRoot.StartsWith($script:tempPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and [System.IO.Path]::GetFileName($script:tempRoot).StartsWith('baobab-pi-candidate-', [System.StringComparison]::OrdinalIgnoreCase)) 'The temporary test root is outside its task-owned temporary scope.'
   Save-ProcessInventory $script:processBefore
@@ -1836,7 +1894,7 @@ try {
   Assert-True ($apiUri.AbsolutePath -eq '/api/pi' -and -not $apiUri.Query -and -not $apiUri.UserInfo) 'ApiBase must be the loopback /api/pi root without credentials or query data.'
   Assert-True (Test-Path -LiteralPath $PiPath) 'The installed Pi executable was not found.'
   Assert-True ($OutputTokens -ge 1 -and $OutputTokens -le 32) 'OutputTokens must be between 1 and 32.'
-  if (-not $ControlsOnly -and -not $SyntheticStreamingOnly) {
+  if (-not $ControlsOnly -and -not $SyntheticStreamingOnly -and -not $PartialOutputFailureOnly) {
     Assert-UsableReferenceInputFile -InputName 'llama-server executable' -Path $LlamaServerPath
     Assert-UsableReferenceInputFile -InputName 'converted F16 model' -Path $ModelPath
     Assert-True (Test-Path -LiteralPath $ChatTemplatePath) 'The reviewed generic base-text template was not found.'
@@ -1871,7 +1929,7 @@ try {
   $candidateModuleUri = [System.Uri]::new((Resolve-Path (Join-Path $PSScriptRoot '..\src\extension.ts')).Path).AbsoluteUri
   [System.IO.File]::WriteAllText($script:providerProbeExtensionPath, (Get-PiProviderProbeSource $candidateModuleUri), [System.Text.UTF8Encoding]::new($false))
 
-  if (-not $ControlsOnly -and -not $SyntheticStreamingOnly) {
+  if (-not $ControlsOnly -and -not $SyntheticStreamingOnly -and -not $PartialOutputFailureOnly) {
     $script:phase = 'llama-server-start'
     $serverArgs = @('--model', (Resolve-Path $ModelPath).Path, '--host', '127.0.0.1', '--port', [string]$LlamaPort, '--ctx-size', '512', '--parallel', '1', '--n-gpu-layers', '0', '--alias', $ModelId, '--jinja', '--chat-template-file', (Resolve-Path $ChatTemplatePath).Path, '--log-file', (Join-Path $script:evidenceDir 'llama-server.log'))
     $serverStart = [System.Diagnostics.ProcessStartInfo]::new((Resolve-Path $LlamaServerPath).Path)
@@ -1941,7 +1999,7 @@ try {
   $state = Invoke-RpcResponse @{ type = 'get_state' }
   Assert-True $state.success 'Pi did not start in temporary RPC mode.'
   Add-TaskProcessDescendants $script:pi.Id 'Temporary Pi RPC'
-  if (-not $SyntheticStreamingOnly) {
+  if (-not $SyntheticStreamingOnly -and -not $PartialOutputFailureOnly) {
     $script:phase = 'provider-refresh-ownership'
     Invoke-PiProviderProbe 'ownership' 'AGENT_PROVIDER_OWNERSHIP:refresh-stable:replacement-changed:cleanup-removed'
     Test-PiCandidateStatusRace
@@ -1994,6 +2052,9 @@ try {
 
     $script:phase = 'synthetic-disable-cancels-set'
     Test-SyntheticCandidateSetDisable 9
+  } elseif ($PartialOutputFailureOnly) {
+    $script:phase = 'partial-output-provider-failure'
+    Test-SyntheticPartialOutputProviderFailure 1
   } else {
     $script:phase = 'failed-start-generation-recovery'
     Test-PiGenerationGapRecovery
