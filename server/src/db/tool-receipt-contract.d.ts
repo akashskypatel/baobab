@@ -6,6 +6,25 @@ export interface ToolIntent {
   readonly branchId: string;
 }
 
+export interface ToolApprovalBinding {
+  readonly actor: string;
+  readonly scope: string;
+  readonly resourceId: string;
+  readonly sessionRevision: {
+    readonly pairingId: string;
+    readonly sessionId: string;
+    readonly pairEpoch: string;
+    readonly acceptedSnapshotSequence: number;
+  };
+  readonly branch: string;
+  readonly scopeCatalogRevision: string;
+  readonly toolRegistryRevision: string;
+  readonly toolId: string;
+  readonly operation: string;
+  readonly argumentDigest: string;
+  readonly effectClass: "read-only" | "state-changing";
+}
+
 export type ToolReceipt = ToolIntent & {
   readonly state: "intent" | "dispatch-eligible" | "dispatched";
   readonly externalEffect: "unknown" | "verified-change" | "verified-no-change";
