@@ -928,6 +928,17 @@ export const useTreeStore = create<TreeState>((set, get) => ({
   },
 
   importConversation: async (data) => {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('invalid-conversation-import');
+    }
+    const conversation = (data as { conversation?: unknown }).conversation;
+    const nodes = (data as { nodes?: unknown }).nodes;
+    if (!conversation || typeof conversation !== 'object' || Array.isArray(conversation) ||
+        typeof (conversation as { id?: unknown }).id !== 'string' ||
+        !(conversation as { id: string }).id.trim() ||
+        !nodes || typeof nodes !== 'object' || Array.isArray(nodes)) {
+      throw new Error('invalid-conversation-import');
+    }
     const oldConv = data.conversation;
     const oldNodes = data.nodes;
 
