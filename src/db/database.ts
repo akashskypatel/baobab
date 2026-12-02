@@ -7,6 +7,27 @@ export interface ConversationResourceCredential {
   secret: string;
 }
 
+interface ConversationEnrollmentAttemptBase {
+  conversationId: string;
+  reservationToken: string;
+  attemptId: string;
+  pairingId: string;
+  pairEpoch: string;
+  expiresAtMs: number;
+}
+
+export interface ConversationEnrollmentReservation extends ConversationEnrollmentAttemptBase {
+  state: 'reserved';
+}
+
+export interface ConversationEnrollmentProofStored extends ConversationEnrollmentAttemptBase {
+  resourceId: string;
+  secret: string;
+  state: 'proof-stored';
+}
+
+export type ConversationEnrollmentAttempt = ConversationEnrollmentReservation | ConversationEnrollmentProofStored;
+
 export class BaobabDB extends Dexie {
   conversations!: Table<Conversation, string>;
   nodes!: Table<TreeNode, string>;
@@ -15,6 +36,7 @@ export class BaobabDB extends Dexie {
   projectFiles!: Table<LocalProjectFile, string>;
   researchRuns!: Table<ResearchRun, string>;
   conversationResourceCredentials!: Table<ConversationResourceCredential, string>;
+  conversationEnrollmentAttempts!: Table<ConversationEnrollmentAttempt, string>;
 
   constructor() {
     super('baobab');
@@ -146,6 +168,9 @@ export class BaobabDB extends Dexie {
     });
     this.version(12).stores({
       conversationResourceCredentials: 'conversationId',
+    });
+    this.version(13).stores({
+      conversationEnrollmentAttempts: 'conversationId',
     });
   }
 }
