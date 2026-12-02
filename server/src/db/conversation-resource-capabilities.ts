@@ -65,13 +65,18 @@ function verifierFor(secret: Buffer): Buffer {
   return createHash("sha256").update(secret).digest();
 }
 
-function checkRow(row: CapabilityRow | undefined, secret: unknown): boolean {
+function matchesRowSecret(row: CapabilityRow | undefined, secret: unknown): boolean {
   const secretBytes = parseSecret(secret);
   if (!secretBytes) return false;
   const candidate = verifierFor(secretBytes);
   const storedIsValid = Buffer.isBuffer(row?.secret_verifier) && row.secret_verifier.length === 32;
   const matches = timingSafeEqual(storedIsValid ? row.secret_verifier : dummyVerifier, candidate);
-  return !!row && storedIsValid && row.state === "active" && matches;
+  return !!row && storedIsValid && matches;
+}
+
+function checkRow(row: CapabilityRow | undefined, secret: unknown): boolean {
+  const matches = matchesRowSecret(row, secret);
+  return !!row && row.state === "active" && matches;
 }
 
 export function createConversationResourceCapability(
@@ -113,7 +118,9 @@ export function revokeConversationResourceCapability(
       const row = db.prepare<[string], CapabilityRow>(
         "SELECT secret_verifier, state FROM conversation_resource_capabilities_v1 WHERE resource_id = ?",
       ).get(resourceId);
-      if (!checkRow(row, secret)) return { status: "denied" } as const;
+      if (!matchesRowSecret(row, secret)) return { status: "denied" } as const;
+      if (row?.state === "revoked") return { status: "revoked" } as const;
+      if (row?.state !== "active") return { status: "denied" } as const;
       const changed = db.prepare(`UPDATE conversation_resource_capabilities_v1 SET state = 'revoked'
         WHERE resource_id = ? AND state = 'active'`).run(resourceId).changes;
       return changed === 1 ? { status: "revoked" } as const : { status: "denied" } as const;

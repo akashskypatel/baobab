@@ -68,6 +68,17 @@ withDatabase((db, reopen) => {
   }).immediate(), /rollback nested revoke/);
   assert.deepEqual(authorizeConversationResource(db, first.resourceId, first.secret), { status: "authorized" });
   assert.deepEqual(revokeConversationResourceCapability(db, first.resourceId, first.secret), { status: "revoked" });
+  assert.equal(db.prepare<[string], { state: string }>(
+    "SELECT state FROM conversation_resource_capabilities_v1 WHERE resource_id = ?",
+  ).get(first.resourceId)?.state, "revoked");
+  const changesBeforeReplay = db.prepare<[], { changes: number }>("SELECT total_changes() AS changes").get()?.changes;
+  assert.deepEqual(revokeConversationResourceCapability(db, first.resourceId, first.secret), { status: "revoked" });
+  const changesAfterReplay = db.prepare<[], { changes: number }>("SELECT total_changes() AS changes").get()?.changes;
+  assert.equal(changesAfterReplay, changesBeforeReplay);
+  assert.deepEqual(revokeConversationResourceCapability(db, first.resourceId, second.secret), { status: "denied" });
+  assert.equal(db.prepare<[string], { state: string }>(
+    "SELECT state FROM conversation_resource_capabilities_v1 WHERE resource_id = ?",
+  ).get(first.resourceId)?.state, "revoked");
   assert.deepEqual(authorizeConversationResource(db, first.resourceId, first.secret), { status: "denied" });
   const reopened = reopen();
   initDatabase(reopened);
