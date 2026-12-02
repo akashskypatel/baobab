@@ -239,6 +239,43 @@ async function run(): Promise<void> {
     });
     assert.equal(activationAfterRevoke.statusCode, 401, "revoked pair cannot reauthorize an enrollment request");
 
+    const resourceRevocation = await app.inject({
+      method: "POST",
+      url: "/api/pi/conversation-enrollment/revoke",
+      headers: host,
+      payload: { resourceId: issuedBody.resourceId, secret: issuedBody.secret },
+    });
+    assert.equal(resourceRevocation.statusCode, 200, "resource proof revokes after its pairing is gone");
+    assert.equal(resourceRevocation.headers["cache-control"], "no-store");
+    assert.deepEqual(resourceRevocation.json(), { status: "revoked" });
+    assert.deepEqual(authorizeConversationResource(db, issuedBody.resourceId, issuedBody.secret), { status: "denied" });
+    const statusAfterResourceRevoke = await app.inject({
+      method: "POST",
+      url: "/api/pi/conversation-enrollment/status",
+      headers: host,
+      payload: { attemptId: issuedBody.attemptId, resourceId: issuedBody.resourceId, secret: issuedBody.secret },
+    });
+    assert.equal(statusAfterResourceRevoke.statusCode, 200);
+    assert.deepEqual(statusAfterResourceRevoke.json(), { status: "revoked" });
+    const replayResourceRevocation = await app.inject({
+      method: "POST",
+      url: "/api/pi/conversation-enrollment/revoke",
+      headers: host,
+      payload: { resourceId: issuedBody.resourceId, secret: issuedBody.secret },
+    });
+    assert.equal(replayResourceRevocation.statusCode, 200, "valid revocation replay is idempotent");
+    assert.equal(replayResourceRevocation.headers["cache-control"], "no-store");
+    assert.deepEqual(replayResourceRevocation.json(), { status: "revoked" });
+    const invalidResourceRevocation = await app.inject({
+      method: "POST",
+      url: "/api/pi/conversation-enrollment/revoke",
+      headers: host,
+      payload: { resourceId: issuedBody.resourceId, secret: wrongSecretBytes.toString("base64url") },
+    });
+    assert.equal(invalidResourceRevocation.statusCode, 401);
+    assert.equal(invalidResourceRevocation.headers["cache-control"], "no-store");
+    assert.deepEqual(invalidResourceRevocation.json(), { error: "enrollment_revocation_denied" });
+
     const stalePairChallenge = await app.inject({
       method: "POST",
       url: "/api/pi/conversation-enrollment/challenges",

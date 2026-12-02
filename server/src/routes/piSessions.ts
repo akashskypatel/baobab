@@ -3,6 +3,7 @@ import type { OutgoingHttpHeaders, ServerResponse } from 'node:http';
 import type Database from 'better-sqlite3';
 import type { FastifyInstance, FastifyPluginOptions, FastifyReply, FastifyRequest } from 'fastify';
 import { getDb } from '../db/index.js';
+import { revokeConversationResourceCapability } from '../db/conversation-resource-capabilities.js';
 import { createConversationResourceEnrollmentRepository } from '../db/conversation-resource-enrollments.js';
 import type { CurrentEnrollmentPairFacts } from '../db/conversation-resource-enrollments.js';
 import { createConversationEnrollmentChallengeStore } from '../services/conversation-enrollment-challenges.js';
@@ -757,6 +758,26 @@ export async function piSessionRoutes(
       if (status === 'denied') return reply.code(401).send({ error: 'enrollment_status_denied' });
       if (status === 'unknown') return reply.code(503).send({ error: 'enrollment_status_unavailable' });
       return reply.send({ status });
+    });
+
+    enrollmentRoutes.post('/conversation-enrollment/revoke', { bodyLimit: 2 * 1024 }, async (request, reply) => {
+      if (!allowRequest(requestKey(request, 'enrollment_revoke'), MAX_CLAIM_ATTEMPTS_PER_MINUTE)) {
+        return reply.code(429).send({ error: 'enrollment_rate_limited' });
+      }
+      const body = request.body as unknown;
+      if (!isObject(body) || !hasOnlyKeys(body, ['resourceId', 'secret']) ||
+          typeof body.resourceId !== 'string' || body.resourceId.length > 36 ||
+          typeof body.secret !== 'string' || body.secret.length > 43) {
+        return reply.code(400).send({ error: 'invalid_enrollment_revocation' });
+      }
+      let result: ReturnType<typeof revokeConversationResourceCapability>;
+      try {
+        result = revokeConversationResourceCapability(dependencies.database ?? getDb(), body.resourceId, body.secret);
+      } catch {
+        return reply.code(503).send({ error: 'enrollment_revocation_unavailable' });
+      }
+      if (result.status === 'denied') return reply.code(401).send({ error: 'enrollment_revocation_denied' });
+      return reply.send({ status: result.status });
     });
   });
 
