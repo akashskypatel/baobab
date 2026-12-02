@@ -8,6 +8,7 @@ import {
   type PiConversationEnrollmentStatus,
 } from './piSessions';
 import {
+  discardConversationEnrollmentAttempt,
   getConversationEnrollmentAttempt,
   promoteConversationEnrollmentAttempt,
   reserveConversationEnrollmentAttempt,
@@ -27,6 +28,7 @@ export interface ConversationEnrollmentAction {
 
 export type ConversationEnrollmentResult =
   | { kind: 'active' }
+  | { kind: 'operation-in-progress' }
   | { kind: 'invalid-action' }
   | { kind: 'conversation-not-current' }
   | { kind: 'pair-not-connected' }
@@ -47,6 +49,7 @@ export type ConversationEnrollmentResult =
 
 export type ConversationEnrollmentReconciliationResult =
   | { kind: 'active' }
+  | { kind: 'operation-in-progress' }
   | { kind: 'no-local-attempt' }
   | { kind: 'reserved-without-proof' }
   | { kind: 'status-unknown' }
@@ -55,11 +58,38 @@ export type ConversationEnrollmentReconciliationResult =
   | { kind: 'promotion-unknown' }
   | { kind: 'promotion-conflict' };
 
+export type ConversationEnrollmentDiscardResult =
+  | { kind: 'reserved-discarded' }
+  | { kind: 'no-local-attempt' }
+  | { kind: 'invalid-action' }
+  | { kind: 'operation-in-progress' }
+  | { kind: 'local-state-unknown' }
+  | { kind: 'pending-preserved' }
+  | { kind: 'active-preserved' }
+  | { kind: 'terminal-discarded'; status: 'revoked' | 'expired' }
+  | { kind: 'status-unknown' }
+  | { kind: 'discard-conflict' };
+
+export type PendingEnrollmentActivationRetryResult =
+  | { kind: 'active' }
+  | { kind: 'operation-in-progress' }
+  | { kind: 'invalid-action' }
+  | { kind: 'local-state-unknown' }
+  | { kind: 'no-pending-proof' }
+  | { kind: 'pair-not-current' }
+  | { kind: 'status-unknown' }
+  | { kind: 'terminal-preserved'; status: 'revoked' | 'expired' }
+  | { kind: 'activation-unknown' }
+  | { kind: 'promotion-unknown' }
+  | { kind: 'promotion-conflict' };
+
 interface PairingContext {
   capability: string;
   pairingId: string;
   pairEpoch: string;
 }
+
+const enrollmentActionsInFlight = new Set<string>();
 
 function currentPairingContext(conversationId: string): PairingContext | null {
   const pair = usePiSessionStore.getState();
@@ -92,6 +122,19 @@ export async function enrollConversationResource(
       action.enrollmentConsentVersion !== 1) return { kind: 'invalid-action' };
   const conversationId = action.conversationId;
   const consentVersion = action.enrollmentConsentVersion;
+  if (enrollmentActionsInFlight.has(conversationId)) return { kind: 'operation-in-progress' };
+  enrollmentActionsInFlight.add(conversationId);
+  try {
+    return await enrollConversationResourceLocked({ conversationId, enrollmentConsentVersion: consentVersion });
+  } finally {
+    enrollmentActionsInFlight.delete(conversationId);
+  }
+}
+
+async function enrollConversationResourceLocked(
+  action: ConversationEnrollmentAction,
+): Promise<ConversationEnrollmentResult> {
+  const { conversationId, enrollmentConsentVersion: consentVersion } = action;
   const context = currentPairingContext(conversationId);
   if (!context) {
     return useTreeStore.getState().currentConversation?.id === conversationId
@@ -178,6 +221,18 @@ export async function enrollConversationResource(
 export async function reconcileConversationEnrollment(
   conversationId: string,
 ): Promise<ConversationEnrollmentReconciliationResult> {
+  if (enrollmentActionsInFlight.has(conversationId)) return { kind: 'operation-in-progress' };
+  enrollmentActionsInFlight.add(conversationId);
+  try {
+    return await reconcileConversationEnrollmentLocked(conversationId);
+  } finally {
+    enrollmentActionsInFlight.delete(conversationId);
+  }
+}
+
+async function reconcileConversationEnrollmentLocked(
+  conversationId: string,
+): Promise<ConversationEnrollmentReconciliationResult> {
   let attempt: ConversationEnrollmentAttempt | undefined;
   try {
     attempt = await getConversationEnrollmentAttempt(conversationId);
@@ -208,5 +263,99 @@ export async function reconcileConversationEnrollment(
     return promoted === 'promoted' ? { kind: 'active' } : { kind: 'promotion-conflict' };
   } catch {
     return { kind: 'promotion-unknown' };
+  }
+}
+
+export async function discardConversationEnrollment(
+  conversationId: string,
+): Promise<ConversationEnrollmentDiscardResult> {
+  if (typeof conversationId !== 'string' || conversationId.trim().length === 0) return { kind: 'invalid-action' };
+  if (enrollmentActionsInFlight.has(conversationId)) return { kind: 'operation-in-progress' };
+  enrollmentActionsInFlight.add(conversationId);
+  try {
+    let attempt: ConversationEnrollmentAttempt | undefined;
+    try {
+      attempt = await getConversationEnrollmentAttempt(conversationId);
+    } catch {
+      return { kind: 'local-state-unknown' };
+    }
+    if (!attempt) return { kind: 'no-local-attempt' };
+    if (attempt.state === 'reserved') {
+      try {
+        const result = await discardConversationEnrollmentAttempt(conversationId, attempt.reservationToken);
+        return result === 'discarded' ? { kind: 'reserved-discarded' } : { kind: 'discard-conflict' };
+      } catch {
+        return { kind: 'local-state-unknown' };
+      }
+    }
+
+    const proof = proofFromAttempt(attempt);
+    let status: PiConversationEnrollmentStatus;
+    try {
+      status = await getConversationEnrollmentStatus(proof);
+    } catch {
+      return { kind: 'status-unknown' };
+    }
+    if (status === 'pending') return { kind: 'pending-preserved' };
+    if (status === 'active') return { kind: 'active-preserved' };
+    try {
+      const result = await discardConversationEnrollmentAttempt(conversationId, attempt.reservationToken, proof, status);
+      return result === 'discarded' ? { kind: 'terminal-discarded', status } : { kind: 'discard-conflict' };
+    } catch {
+      return { kind: 'local-state-unknown' };
+    }
+  } finally {
+    enrollmentActionsInFlight.delete(conversationId);
+  }
+}
+
+export async function retryPendingConversationEnrollmentActivation(
+  conversationId: string,
+): Promise<PendingEnrollmentActivationRetryResult> {
+  if (typeof conversationId !== 'string' || conversationId.trim().length === 0) return { kind: 'invalid-action' };
+  if (enrollmentActionsInFlight.has(conversationId)) return { kind: 'operation-in-progress' };
+  enrollmentActionsInFlight.add(conversationId);
+  try {
+    const context = currentPairingContext(conversationId);
+    if (!context) return { kind: 'pair-not-current' };
+    let attempt: ConversationEnrollmentAttempt | undefined;
+    try {
+      attempt = await getConversationEnrollmentAttempt(conversationId);
+    } catch {
+      return { kind: 'local-state-unknown' };
+    }
+    if (!attempt || attempt.state !== 'proof-stored') return { kind: 'no-pending-proof' };
+    if (attempt.pairingId !== context.pairingId || attempt.pairEpoch !== context.pairEpoch) return { kind: 'pair-not-current' };
+
+    const proof = proofFromAttempt(attempt);
+    let status: PiConversationEnrollmentStatus;
+    try {
+      status = await getConversationEnrollmentStatus(proof);
+    } catch {
+      return { kind: 'status-unknown' };
+    }
+    if (status === 'revoked' || status === 'expired') return { kind: 'terminal-preserved', status };
+    if (status === 'active') {
+      try {
+        const promoted = await promoteConversationEnrollmentAttempt(conversationId, attempt.reservationToken, proof, 'active');
+        return promoted === 'promoted' ? { kind: 'active' } : { kind: 'promotion-conflict' };
+      } catch {
+        return { kind: 'promotion-unknown' };
+      }
+    }
+    if (!contextStillCurrent(conversationId, context)) return { kind: 'pair-not-current' };
+    try {
+      await activateConversationResourceCredential(context.capability, proof);
+    } catch {
+      return { kind: 'activation-unknown' };
+    }
+    try {
+      const promoted = await promoteConversationEnrollmentAttempt(conversationId, attempt.reservationToken, proof, 'active');
+      return promoted === 'promoted' ? { kind: 'active' } : { kind: 'promotion-conflict' };
+    } catch {
+      return { kind: 'promotion-unknown' };
+    }
+  } finally {
+    enrollmentActionsInFlight.delete(conversationId);
   }
 }
