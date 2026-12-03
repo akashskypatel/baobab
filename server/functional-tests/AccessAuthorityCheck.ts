@@ -20,6 +20,8 @@ const path = join(directory, "authority.sqlite");
 let db: Database.Database | undefined;
 let observer: Database.Database | undefined;
 let failedBootstrapDb: Database.Database | undefined;
+let unknownCommitDb: Database.Database | undefined;
+let unknownCommitObserver: Database.Database | undefined;
 let assertions = 0;
 let report: string | undefined;
 const operator: TrustedOperatorContext = { operatorRef: "operator-test-1", authorizationSource: "os-acl" };
@@ -47,6 +49,30 @@ function events(connection: Database.Database): AdminAuditEvent[] {
   ).all().map(row => JSON.parse(row.canonical_body) as AdminAuditEvent);
 }
 
+function commitAcknowledgmentLosingProxy(real: Database.Database): {
+  db: Database.Database;
+  interceptions: () => number;
+} {
+  let interceptions = 0;
+  const db = new Proxy(real, {
+    get(target, property) {
+      if (property === "exec") {
+        return (sql: string) => {
+          if (interceptions === 0 && sql === "COMMIT") {
+            interceptions += 1;
+            target.exec(sql);
+            throw new Error("synthetic-commit-acknowledgment-lost");
+          }
+          return target.exec(sql);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as Database.Database;
+  return { db, interceptions: () => interceptions };
+}
+
 try {
   const failedBootstrapPath = join(directory, "failed-bootstrap.sqlite");
   failedBootstrapDb = new Database(failedBootstrapPath);
@@ -72,6 +98,60 @@ try {
   check(revision(failedBootstrapDb), beforeFailedBootstrapRevision, "failed first bootstrap preserves policy revision");
   failedBootstrapDb.close();
   failedBootstrapDb = undefined;
+
+  const unknownCommitPath = join(directory, "unknown-commit.sqlite");
+  const realUnknownCommitDb = new Database(unknownCommitPath);
+  unknownCommitDb = realUnknownCommitDb;
+  realUnknownCommitDb.pragma("foreign_keys = ON");
+  initializeAccessAuthority(realUnknownCommitDb, 5000);
+  initializeAccessAdminAuditSchema(realUnknownCommitDb);
+  realUnknownCommitDb.pragma("journal_mode = WAL");
+  unknownCommitObserver = new Database(unknownCommitPath);
+  unknownCommitObserver.pragma("foreign_keys = ON");
+  const beforeUnknownRevision = revision(unknownCommitObserver);
+  const unknownCommitProxy = commitAcknowledgmentLosingProxy(realUnknownCommitDb);
+  const lostCommitAck = bootstrapOperatorCredential({
+    db: unknownCommitProxy.db, operator, actorId: "actor-unknown-commit", projectId: "project-unknown-commit",
+    subjectId: "file-unknown-commit", destination: "baobab.files.read-text", ttlSeconds: 300, nowEpochMs: 5000,
+  });
+  check(lostCommitAck.status, "unknown", "lost COMMIT acknowledgment reports unknown");
+  check("value" in lostCommitAck, false, "lost COMMIT acknowledgment returns no credential value");
+  check(Object.keys(lostCommitAck).sort(), ["status"], "unknown result carries no value or secret field");
+  check(unknownCommitProxy.interceptions(), 1, "fixture injected exactly one COMMIT acknowledgment loss");
+  check(realUnknownCommitDb.inTransaction, false, "lost COMMIT acknowledgment leaves no open transaction");
+  check(count(unknownCommitObserver, "access_actors_v1"), 1, "lost-ack bootstrap commits actor state");
+  check(count(unknownCommitObserver, "access_credentials_v1"), 1, "lost-ack bootstrap commits credential state");
+  check(count(unknownCommitObserver, "access_grants_v1"), 1, "lost-ack bootstrap commits grant state");
+  check(count(unknownCommitObserver, "access_admin_events"), 1, "lost-ack bootstrap commits minimized event");
+  check(unknownCommitObserver.prepare<[], { actor_id: string }>(
+    "SELECT actor_id FROM access_actors_v1",
+  ).get(), { actor_id: "actor-unknown-commit" }, "lost-ack actor row is exact");
+  check(unknownCommitObserver.prepare<[], { expires_at_ms: number }>(
+    "SELECT expires_at_ms FROM access_credentials_v1",
+  ).get(), { expires_at_ms: 305000 }, "lost-ack credential expiry is exact");
+  check(unknownCommitObserver.prepare<[], { project_id: string; subject_id: string; destination: string }>(
+    "SELECT project_id, subject_id, destination FROM access_grants_v1",
+  ).get(), {
+    project_id: "project-unknown-commit", subject_id: "file-unknown-commit", destination: "baobab.files.read-text",
+  }, "lost-ack grant row is exact");
+  const lostCommitEvent = events(unknownCommitObserver)[0];
+  check(lostCommitEvent.actor, { kind: "local-operator", operatorRef: "operator-test-1" },
+    "lost-ack event records the tagged operator reference");
+  check(lostCommitEvent.operation, "credential.bootstrap", "lost-ack event operation is explicit");
+  check(lostCommitEvent.subject, {
+    kind: "actor", ref: "actor-unknown-commit",
+    initialGrant: { projectRef: "project-unknown-commit", fileRef: "file-unknown-commit" },
+  }, "lost-ack event binds the exact actor and inserted project/file grant");
+  check(Object.keys(lostCommitEvent).sort(),
+    ["actor", "correlationId", "eventId", "occurredAtMs", "operation", "outcome", "reason", "scopeId", "subject"].sort(),
+    "lost-ack event contains only the writer's closed fields");
+  check(lostCommitEvent.reason, "provisioned", "lost-ack event reason is exact");
+  check(lostCommitEvent.outcome, "allow", "lost-ack event outcome is exact");
+  check(lostCommitEvent.occurredAtMs, 5000, "lost-ack event time is exact");
+  check(lostCommitEvent.scopeId, null, "lost-ack event scope is null");
+  const afterUnknownRevision = revision(unknownCommitObserver);
+  check(typeof afterUnknownRevision, "string", "lost-ack policy revision is present");
+  check(afterUnknownRevision !== beforeUnknownRevision, true, "lost-ack bootstrap advances policy revision");
 
   db = new Database(path);
   db.pragma("foreign_keys = ON");
@@ -184,6 +264,8 @@ try {
   check(read(observer, "file-1", 2001).status, "deny", "revoked credential denied");
   report = `PASS AccessAuthorityCheck (${assertions} assertions; synthetic DB only; no OS adapter or production wiring)\n`;
 } finally {
+  unknownCommitObserver?.close();
+  unknownCommitDb?.close();
   observer?.close();
   db?.close();
   failedBootstrapDb?.close();
