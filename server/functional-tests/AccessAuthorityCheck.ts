@@ -4,60 +4,102 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  initializeAccessAdminAuditSchema,
+  type AdminAuditEvent,
+} from "../src/db/access-admin-audit.js";
+import {
   initializeAccessAuthority,
   bootstrapOperatorCredential,
   revokeOperatorCredential,
   checkCurrentFileRead,
-  type AppendAccessEvent,
   type TrustedOperatorContext,
 } from "../src/db/access-authority.js";
 
 const directory = mkdtempSync(join(tmpdir(), "baobab-access-authority-"));
 const path = join(directory, "authority.sqlite");
 let db: Database.Database | undefined;
-let reopened: Database.Database | undefined;
-let conflictDb: Database.Database | undefined;
+let observer: Database.Database | undefined;
+let failedBootstrapDb: Database.Database | undefined;
 let assertions = 0;
 let report: string | undefined;
-const operator: TrustedOperatorContext = { operatorId: "operator-test-1", authorizationSource: "os-acl" };
+const operator: TrustedOperatorContext = { operatorRef: "operator-test-1", authorizationSource: "os-acl" };
 
 function check(actual: unknown, expected: unknown, label: string): void {
   assertions += 1;
   assert.deepEqual(actual, expected, label);
 }
 
-function createFixtureEventStore(connection: Database.Database): void {
-  connection.exec(`CREATE TABLE test_access_events (
-    event_id TEXT PRIMARY KEY NOT NULL, correlation_id TEXT NOT NULL, operator_id TEXT,
-    target_actor_id TEXT, scope_id TEXT, project_id TEXT, subject_type TEXT, subject_id TEXT,
-    operation TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL, occurred_at_ms INTEGER NOT NULL
-  )`);
+function count(connection: Database.Database, table: "access_admin_events" | "access_actors_v1" | "access_credentials_v1" | "access_grants_v1"): number {
+  const row = connection.prepare<[], { count: number }>(`SELECT COUNT(*) AS count FROM ${table}`).get();
+  if (!row) throw new Error("fixture-count-row-missing");
+  return row.count;
 }
 
-function eventAppender(tx: Database.Database, event: Parameters<AppendAccessEvent>[1]): "inserted_in_transaction" {
-  tx.prepare(`INSERT INTO test_access_events
-    (event_id, correlation_id, operator_id, target_actor_id, scope_id, project_id, subject_type, subject_id,
-     operation, outcome, reason, occurred_at_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(event.eventId, event.correlationId, event.operatorId, event.targetActorId, event.scopeId,
-      event.projectId, event.subjectType, event.subjectId, event.operation, event.outcome, event.reason, event.occurredAtMs);
-  return "inserted_in_transaction";
+function revision(connection: Database.Database): string | undefined {
+  return connection.prepare<[], { revision: string }>(
+    "SELECT revision FROM access_policy_meta_v1 WHERE singleton_id = 1",
+  ).get()?.revision;
+}
+
+function events(connection: Database.Database): AdminAuditEvent[] {
+  return connection.prepare<[], { canonical_body: string }>(
+    "SELECT canonical_body FROM access_admin_events ORDER BY rowid",
+  ).all().map(row => JSON.parse(row.canonical_body) as AdminAuditEvent);
 }
 
 try {
-  const dbPath = path;
-  db = new Database(dbPath);
+  const failedBootstrapPath = join(directory, "failed-bootstrap.sqlite");
+  failedBootstrapDb = new Database(failedBootstrapPath);
+  failedBootstrapDb.pragma("foreign_keys = ON");
+  initializeAccessAuthority(failedBootstrapDb, 900);
+  initializeAccessAdminAuditSchema(failedBootstrapDb);
+  const beforeFailedBootstrapRevision = revision(failedBootstrapDb);
+  failedBootstrapDb.exec(`CREATE TRIGGER synthetic_admin_audit_failure
+    BEFORE INSERT ON access_admin_events
+    BEGIN SELECT RAISE(ABORT, 'synthetic admin audit SQL failure'); END`);
+  const failedBootstrap = bootstrapOperatorCredential({
+    db: failedBootstrapDb, operator, actorId: "actor-failed", projectId: "project-failed", subjectId: "file-failed",
+    destination: "baobab.files.read-text", ttlSeconds: 300, nowEpochMs: 900,
+  });
+  check(failedBootstrap.status, "rolled-back", "real writer failure rolls back first bootstrap");
+  check("value" in failedBootstrap, false, "failed bootstrap returns no credential");
+  failedBootstrapDb.close();
+  failedBootstrapDb = new Database(failedBootstrapPath, { readonly: true });
+  check(count(failedBootstrapDb, "access_actors_v1"), 0, "failed first bootstrap leaves no actor");
+  check(count(failedBootstrapDb, "access_credentials_v1"), 0, "failed first bootstrap leaves no credential row");
+  check(count(failedBootstrapDb, "access_grants_v1"), 0, "failed first bootstrap leaves no grant");
+  check(count(failedBootstrapDb, "access_admin_events"), 0, "failed first bootstrap leaves no event");
+  check(revision(failedBootstrapDb), beforeFailedBootstrapRevision, "failed first bootstrap preserves policy revision");
+  failedBootstrapDb.close();
+  failedBootstrapDb = undefined;
+
+  db = new Database(path);
   db.pragma("foreign_keys = ON");
   initializeAccessAuthority(db, 1000);
-  createFixtureEventStore(db);
+  initializeAccessAdminAuditSchema(db);
+  db.pragma("journal_mode = WAL");
+  observer = new Database(path);
+  observer.pragma("foreign_keys = ON");
 
   const boot = bootstrapOperatorCredential({
     db, operator, actorId: "actor-1", projectId: "project-1", subjectId: "file-1",
-    destination: "baobab.files.read-text", ttlSeconds: 300, nowEpochMs: 1000, append: eventAppender,
+    destination: "baobab.files.read-text", ttlSeconds: 300, nowEpochMs: 1000,
   });
-  check(boot.status, "committed", "first actor bootstrap commits");
-  if (boot.status !== "committed") throw new Error("expected committed bootstrap");
+  check(boot.status, "committed", "first actor bootstrap commits with the real admin writer");
+  if (boot.status !== "committed") throw new Error("expected-committed-bootstrap");
   check(boot.value.expiresAtMs, 301000, "TTL produces bounded expiry");
+  check(count(observer, "access_admin_events"), 1, "bootstrap event is durable to an independent connection");
+  const bootstrapEvent = events(observer)[0];
+  check(bootstrapEvent.actor, { kind: "local-operator", operatorRef: "operator-test-1" },
+    "bootstrap records the tagged operator reference");
+  check(bootstrapEvent.operation, "credential.bootstrap", "bootstrap operation is explicit");
+  check(bootstrapEvent.subject, {
+    kind: "actor", ref: "actor-1", initialGrant: { projectRef: "project-1", fileRef: "file-1" },
+  }, "bootstrap event binds the exact actor and inserted project/file grant");
+  check(JSON.stringify(bootstrapEvent).includes(boot.value.token), false, "audit event does not contain issued token");
+  check(Object.keys(bootstrapEvent).sort(),
+    ["actor", "correlationId", "eventId", "occurredAtMs", "operation", "outcome", "reason", "scopeId", "subject"].sort(),
+    "event contains only the writer's closed fields");
 
   const read = (connection: Database.Database, file: string, time: number, project = "project-1", token = boot.value.token) =>
     connection.transaction(() => checkCurrentFileRead({ db: connection, credentialId: boot.value.credentialId,
@@ -89,78 +131,62 @@ try {
   for (const ttlSeconds of [0, -1, 86401, NaN]) {
     check(bootstrapOperatorCredential({ db, operator, actorId: `bad-${String(ttlSeconds)}`,
       projectId: "project-1", subjectId: `bad-file-${String(ttlSeconds)}`, destination: "baobab.files.read-text",
-      ttlSeconds, nowEpochMs: 1000, append: eventAppender }).status, "invalid", "invalid TTL rejected");
+      ttlSeconds, nowEpochMs: 1000 }).status, "invalid", "invalid TTL rejected");
   }
   db.transaction(() => {
     check(bootstrapOperatorCredential({ db: db!, operator, actorId: "nested", projectId: "project-1",
       subjectId: "nested-file", destination: "baobab.files.read-text", ttlSeconds: 300,
-      nowEpochMs: 1100, append: eventAppender }).status, "invalid", "nested mutation rejected");
+      nowEpochMs: 1100 }).status, "invalid", "nested mutation rejected");
   }).immediate();
   const secondBootstrap = bootstrapOperatorCredential({ db, operator, actorId: "actor-2", projectId: "project-1",
-    subjectId: "file-2", destination: "baobab.files.read-text", ttlSeconds: 300, nowEpochMs: 1200, append: eventAppender });
+    subjectId: "file-2", destination: "baobab.files.read-text", ttlSeconds: 300, nowEpochMs: 1200 });
   check(secondBootstrap.status, "conflict", "only first actor bootstrap is supported");
   check("value" in secondBootstrap, false, "conflict releases no token");
+  check(count(observer, "access_actors_v1"), 1, "second bootstrap adds no actor");
+  check(count(observer, "access_credentials_v1"), 1, "second bootstrap adds no credential");
+  check(count(observer, "access_grants_v1"), 1, "second bootstrap adds no grant");
+  check(count(observer, "access_admin_events"), 1, "second bootstrap adds no audit event");
 
-  conflictDb = new Database(join(directory, "conflict.sqlite"));
-  initializeAccessAuthority(conflictDb, 1000);
-  createFixtureEventStore(conflictDb);
-  const conflictCounts = () => ({
-    actors: conflictDb!.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM access_actors_v1").get()?.count,
-    credentials: conflictDb!.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM access_credentials_v1").get()?.count,
-    grants: conflictDb!.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM access_grants_v1").get()?.count,
-    events: conflictDb!.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM test_access_events").get()?.count,
-    revision: conflictDb!.prepare<[], { revision: string }>("SELECT revision FROM access_policy_meta_v1 WHERE singleton_id = 1").get()?.revision,
-  });
-  const beforeConflictCounts = conflictCounts();
-  let conflictAppenderCalls = 0;
-  const countedConflictAppender: AppendAccessEvent = () => { conflictAppenderCalls += 1; return "conflict"; };
-  const appendConflict = bootstrapOperatorCredential({ db: conflictDb, operator, actorId: "actor-conflict", projectId: "project-1",
-    subjectId: "file-conflict", destination: "baobab.files.read-text", ttlSeconds: 300, nowEpochMs: 1300, append: countedConflictAppender });
-  check(appendConflict.status, "conflict", "bootstrap audit conflict is surfaced");
-  check("value" in appendConflict, false, "conflict returns no secret");
-  check(conflictAppenderCalls, 1, "conflict appender invoked");
-  check(conflictCounts(), beforeConflictCounts, "conflicting append rolls back actor, credential, grant, revision, and event");
-  let identicalAppenderCalls = 0;
-  const identicalAppender: AppendAccessEvent = () => { identicalAppenderCalls += 1; return "identical_existing_event"; };
-  const appendIdentical = bootstrapOperatorCredential({ db: conflictDb, operator, actorId: "actor-identical", projectId: "project-1",
-    subjectId: "file-identical", destination: "baobab.files.read-text", ttlSeconds: 300, nowEpochMs: 1300, append: identicalAppender });
-  check(appendIdentical.status, "conflict", "identical-event result cannot authorize mutation");
-  check("value" in appendIdentical, false, "identical result releases no secret");
-  check(identicalAppenderCalls, 1, "identical appender invoked");
-  check(conflictCounts(), beforeConflictCounts, "identical-event response rolls back all authority state");
-
-  reopened = new Database(dbPath);
-  reopened.pragma("foreign_keys = ON");
-  check(read(reopened, "file-1", 1400).status, "allow", "credential/grant survive reopen");
-  const eventCount = reopened.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM test_access_events").get()?.count;
-  const policyRevision = reopened.prepare<[], { revision: string }>(
-    "SELECT revision FROM access_policy_meta_v1 WHERE singleton_id = 1",
-  ).get()?.revision;
-  const failingAppender: AppendAccessEvent = (tx, event) => { eventAppender(tx, event); throw new Error("append-failure"); };
-  const failedRevoke = revokeOperatorCredential({ db: reopened, operator, credentialId: boot.value.credentialId,
-    nowEpochMs: 1500, append: failingAppender });
-  check(failedRevoke.status, "rolled-back", "appender throw plus confirmed rollback is reported rolled back");
+  const beforeFailedRevoke = {
+    actors: count(observer, "access_actors_v1"),
+    credentials: count(observer, "access_credentials_v1"),
+    grants: count(observer, "access_grants_v1"),
+    events: count(observer, "access_admin_events"),
+    revision: revision(observer),
+  };
+  db.exec(`CREATE TRIGGER synthetic_admin_audit_failure
+    BEFORE INSERT ON access_admin_events
+    BEGIN SELECT RAISE(ABORT, 'synthetic admin audit SQL failure'); END`);
+  const failedRevoke = revokeOperatorCredential({ db, operator, credentialId: boot.value.credentialId, nowEpochMs: 1500 });
+  check(failedRevoke.status, "rolled-back", "real writer failure plus confirmed rollback is reported rolled back");
   check("value" in failedRevoke, false, "rolled-back revoke has no success value");
-  check(read(reopened, "file-1", 1600).status, "allow", "failed revoke does not claim revocation");
-  check(reopened.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM test_access_events").get()?.count,
-    eventCount, "failed revoke event insert rolled back");
-  check(reopened.prepare<[], { revision: string }>("SELECT revision FROM access_policy_meta_v1 WHERE singleton_id = 1").get()?.revision,
-    policyRevision, "failed revoke policy revision rolled back");
-  reopened.transaction(() => {
-    check(revokeOperatorCredential({ db: reopened!, operator, credentialId: boot.value.credentialId,
-      nowEpochMs: 1700, append: eventAppender }).status, "invalid", "nested revoke rejected");
-  }).immediate();
-  const revoke = revokeOperatorCredential({ db: reopened, operator, credentialId: boot.value.credentialId,
-    nowEpochMs: 2000, append: eventAppender });
-  check(revoke.status, "committed", "revoke commits with event");
-  check(read(reopened, "file-1", 2001).status, "deny", "revoked credential denied");
-  reopened.close(); reopened = undefined;
+  check(count(observer, "access_actors_v1"), beforeFailedRevoke.actors, "failed revoke preserves actor state");
+  check(count(observer, "access_credentials_v1"), beforeFailedRevoke.credentials, "failed revoke preserves credential state");
+  check(count(observer, "access_grants_v1"), beforeFailedRevoke.grants, "failed revoke preserves grant state");
+  check(count(observer, "access_admin_events"), beforeFailedRevoke.events, "failed revoke event is not durable");
+  check(revision(observer), beforeFailedRevoke.revision, "failed revoke preserves policy revision");
+  check(read(observer, "file-1", 1600).status, "allow", "failed revoke does not claim revocation");
+  db.exec("DROP TRIGGER synthetic_admin_audit_failure");
 
-  report = `PASS AccessAuthorityCheck (${assertions} assertions)\n`;
+  db.transaction(() => {
+    check(revokeOperatorCredential({ db: db!, operator, credentialId: boot.value.credentialId,
+      nowEpochMs: 1700 }).status, "invalid", "nested revoke rejected");
+  }).immediate();
+  const revoke = revokeOperatorCredential({ db, operator, credentialId: boot.value.credentialId, nowEpochMs: 2000 });
+  check(revoke.status, "committed", "revoke commits with real writer event");
+  check(count(observer, "access_admin_events"), 2, "revoke event is durable to an independent connection");
+  const revokeEvent = events(observer)[1];
+  check(revokeEvent.actor, { kind: "local-operator", operatorRef: "operator-test-1" },
+    "revoke records the tagged operator reference");
+  check(revokeEvent.subject, { kind: "credential", ref: boot.value.credentialId },
+    "revoke event identifies only the credential subject");
+  check(Object.keys(revokeEvent.subject).sort(), ["kind", "ref"], "revoke subject omits actor and grant data");
+  check(read(observer, "file-1", 2001).status, "deny", "revoked credential denied");
+  report = `PASS AccessAuthorityCheck (${assertions} assertions; synthetic DB only; no OS adapter or production wiring)\n`;
 } finally {
-  reopened?.close();
-  conflictDb?.close();
+  observer?.close();
   db?.close();
+  failedBootstrapDb?.close();
   rmSync(directory, { recursive: true, force: true });
 }
 if (report) process.stdout.write(report);

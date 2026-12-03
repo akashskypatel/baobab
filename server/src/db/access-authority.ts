@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type Database from "better-sqlite3";
+import { appendAdminEvent, type AdminAuditEvent, type AdminAppendVisibility } from "./access-admin-audit.js";
 
 export const accessAuthoritySchema = `
   CREATE TABLE IF NOT EXISTS access_actors_v1 (
@@ -31,28 +32,9 @@ export const accessAuthoritySchema = `
   );
 `;
 
-export type AccessAuditEvent = {
-  eventId: string;
-  correlationId: string;
-  operatorId: string | null;
-  targetActorId: string | null;
-  scopeId: string | null;
-  projectId: string | null;
-  subjectType: "actor" | "credential" | "file" | null;
-  subjectId: string | null;
-  operation: "credential.bootstrap" | "credential.revoke" | "file.read-text";
-  outcome: "allow" | "deny";
-  reason: "provisioned" | "revoked" | "credential-invalid" | "policy-denied";
-  occurredAtMs: number;
-};
-
-/** Synchronous same-connection append only. Caller owns the enclosing transaction and commit. */
-export type AppendAccessEvent = (tx: Database.Database, event: AccessAuditEvent) =>
-  "inserted_in_transaction" | "identical_existing_event" | "conflict";
-
 export type TrustedOperatorContext = {
   // Trusted input from the future OS-authorized CLI adapter; this module does not authenticate it.
-  readonly operatorId: string;
+  readonly operatorRef: string;
   readonly authorizationSource: "os-acl";
 };
 
@@ -95,16 +77,15 @@ function isCanonicalCredentialToken(value: unknown): value is string {
 }
 
 function validOperator(operator: TrustedOperatorContext): boolean {
-  return !!operator && nonempty(operator.operatorId) && operator.authorizationSource === "os-acl";
+  return !!operator && nonempty(operator.operatorRef) && operator.authorizationSource === "os-acl";
 }
 
 function appendMutationEvent(
   tx: Database.Database,
-  append: AppendAccessEvent,
-  event: AccessAuditEvent,
+  event: AdminAuditEvent,
 ): void {
   if (!tx.inTransaction) throw new Error("audit-appender-requires-active-transaction");
-  const result = append(tx, event);
+  const result: AdminAppendVisibility = appendAdminEvent(tx, event);
   if (!tx.inTransaction) throw new Error("audit-appender-ended-transaction");
   if (result === "inserted_in_transaction") return;
   throw new DomainConflict(result === "identical_existing_event" ? "access-event-duplicate" : "access-event-conflict");
@@ -153,24 +134,18 @@ export function bootstrapOperatorCredential(input: {
   destination: string;
   ttlSeconds: number;
   nowEpochMs: number;
-  append: AppendAccessEvent;
 }): MutationResult<AccessCredential> {
-  const { db, operator, actorId, projectId, subjectId, destination, ttlSeconds, nowEpochMs, append } = input;
+  const { db, operator, actorId, projectId, subjectId, destination, ttlSeconds, nowEpochMs } = input;
   if (!validOperator(operator)) return { status: "denied" };
   if (!nonempty(actorId) || !nonempty(projectId) || !nonempty(subjectId) ||
       !nonempty(destination) || destination !== "baobab.files.read-text" ||
       !Number.isSafeInteger(ttlSeconds) || ttlSeconds < MIN_TTL_SECONDS || ttlSeconds > MAX_TTL_SECONDS ||
-      !safeTime(nowEpochMs) || !db || typeof append !== "function") return { status: "invalid", reason: "invalid-provision-input" };
+      !safeTime(nowEpochMs) || !db) return { status: "invalid", reason: "invalid-provision-input" };
 
   const credentialId = randomUUID();
   const token = randomBytes(32).toString("base64url");
   const expiresAtMs = nowEpochMs + ttlSeconds * 1000;
   if (!safeTime(expiresAtMs)) return { status: "invalid", reason: "expiry-overflow" };
-  const event: AccessAuditEvent = {
-    eventId: randomUUID(), correlationId: randomUUID(), operatorId: operator.operatorId, targetActorId: actorId,
-    scopeId: null, projectId, subjectType: "actor", subjectId: actorId, operation: "credential.bootstrap", outcome: "allow",
-    reason: "provisioned", occurredAtMs: nowEpochMs,
-  };
   return runOwnedMutation(db, () => {
       const actorCount = db.prepare<[], { count: number }>("SELECT COUNT(*) AS count FROM access_actors_v1").get()?.count ?? 0;
       if (actorCount !== 0) throw new DomainConflict("bootstrap-already-completed");
@@ -184,7 +159,13 @@ export function bootstrapOperatorCredential(input: {
         .run(actorId, "read-file-text", projectId, subjectId, destination, nowEpochMs);
       if (grant.changes !== 1) throw new Error("grant-write-failed");
       db.prepare("UPDATE access_policy_meta_v1 SET revision = ? WHERE singleton_id = 1").run(randomUUID());
-      appendMutationEvent(db, append, event);
+      const event: AdminAuditEvent = {
+        eventId: randomUUID(), correlationId: randomUUID(), occurredAtMs: nowEpochMs,
+        actor: { kind: "local-operator", operatorRef: operator.operatorRef },
+        operation: "credential.bootstrap", outcome: "allow", reason: "provisioned", scopeId: null,
+        subject: { kind: "actor", ref: actorId, initialGrant: { projectRef: projectId, fileRef: subjectId } },
+      };
+      appendMutationEvent(db, event);
       return { credentialId, actorId, token, expiresAtMs } satisfies AccessCredential;
     });
 }
@@ -194,22 +175,21 @@ export function revokeOperatorCredential(input: {
   operator: TrustedOperatorContext;
   credentialId: string;
   nowEpochMs: number;
-  append: AppendAccessEvent;
 }): MutationResult<null> {
-  const { db, operator, credentialId, nowEpochMs, append } = input;
+  const { db, operator, credentialId, nowEpochMs } = input;
   if (!validOperator(operator)) return { status: "denied" };
-  if (!nonempty(credentialId) || !safeTime(nowEpochMs) || !db || typeof append !== "function") {
+  if (!nonempty(credentialId) || !safeTime(nowEpochMs) || !db) {
     return { status: "invalid", reason: "invalid-revoke-input" };
   }
-  const event: AccessAuditEvent = {
-    eventId: randomUUID(), correlationId: randomUUID(), operatorId: operator.operatorId, targetActorId: null,
-    scopeId: null, projectId: null, subjectType: "credential", subjectId: credentialId,
-    operation: "credential.revoke", outcome: "allow",
-    reason: "revoked", occurredAtMs: nowEpochMs,
+  const event: AdminAuditEvent = {
+    eventId: randomUUID(), correlationId: randomUUID(), occurredAtMs: nowEpochMs,
+    actor: { kind: "local-operator", operatorRef: operator.operatorRef },
+    operation: "credential.revoke", outcome: "allow", reason: "revoked", scopeId: null,
+    subject: { kind: "credential", ref: credentialId },
   };
   const result = runOwnedMutation(db, () => {
-      const row = db.prepare<[string], { actor_id: string; revoked_at_ms: number | null }>(
-        "SELECT actor_id, revoked_at_ms FROM access_credentials_v1 WHERE credential_id = ?",
+      const row = db.prepare<[string], { revoked_at_ms: number | null }>(
+        "SELECT revoked_at_ms FROM access_credentials_v1 WHERE credential_id = ?",
       ).get(credentialId);
       if (!row) throw new DomainConflict("credential-missing");
       if (row.revoked_at_ms !== null) throw new DomainConflict("credential-already-revoked");
@@ -217,7 +197,7 @@ export function revokeOperatorCredential(input: {
         WHERE credential_id = ? AND revoked_at_ms IS NULL`).run(nowEpochMs, credentialId);
       if (result.changes !== 1) throw new DomainConflict("credential-revoke-conflict");
       db.prepare("UPDATE access_policy_meta_v1 SET revision = ? WHERE singleton_id = 1").run(randomUUID());
-      appendMutationEvent(db, append, { ...event, targetActorId: row.actor_id });
+      appendMutationEvent(db, event);
       return null;
     });
   return result;
