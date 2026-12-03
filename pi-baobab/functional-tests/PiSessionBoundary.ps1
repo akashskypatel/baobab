@@ -20,12 +20,13 @@ $claimWindowStarted = $null
 $claimAttemptsInWindow = 0
 $scriptSucceeded = $false
 $failureMessage = $null
+$cleanupFailures = [System.Collections.Generic.List[string]]::new()
+$failurePhase = 'setup'
 $rpcStderrTask = $null
 $installOutputTask = $null
 $installErrorTask = $null
 $processBeforePath = Join-Path $testRoot 'process-before.csv'
 $processAfterPath = Join-Path $testRoot 'process-after.csv'
-$failurePath = Join-Path $testRoot 'runner-failure.txt'
 $evidenceBase = Join-Path $env:USERPROFILE '.codex\evidence'
 $evidencePath = Join-Path $evidenceBase ('AGENT_pi-session-boundary-' + [guid]::NewGuid().ToString('N'))
 
@@ -40,6 +41,11 @@ function Assert-True([bool]$Condition, [string]$Message) {
 function Redact-Diagnostic([string]$Text) {
   if (-not $Text) { return '' }
   return ($Text -replace 'One-time code: [A-F0-9-]+', 'One-time code: [redacted]' -replace '\b[A-F0-9]{8}(?:-[A-F0-9]{8}){3}\b', '[redacted pairing code]' -replace '(?i)Bearer\s+[A-F0-9]{64}', 'Bearer [redacted]' -replace '\b[A-F0-9]{32}\b', '[redacted 32-character secret]' -replace '\b[A-F0-9]{64}\b', '[redacted 64-character secret]')
+}
+
+function Add-CleanupFailure([string]$Category) {
+  $script:cleanupFailures.Add($Category)
+  $script:scriptSucceeded = $false
 }
 
 function Save-ProcessInventory([string]$Path) {
@@ -375,6 +381,7 @@ function Assert-SnapshotMarkers($Snapshot, [string[]]$ExpectedText, [string[]]$E
 }
 
 try {
+  $failurePhase = 'api-preflight'
   $http.Timeout = [TimeSpan]::FromSeconds(5)
   $ApiBase = $ApiBase.TrimEnd('/')
   foreach ($directory in @($testRoot, $project, $config, $sessions)) { New-Item -ItemType Directory -Force -Path $directory | Out-Null }
@@ -394,6 +401,7 @@ try {
   New-SessionFixture $largeFixture '30000000-0000-4000-8000-000000000002' ('é' * 250000) $false
   New-SessionFixture $overLimitFixture '30000000-0000-4000-8000-000000000003' ('é' * 270000) $false
 
+  $failurePhase = 'pi-extension-install'
   $install = [System.Diagnostics.ProcessStartInfo]::new($PiPath)
   $install.ArgumentList.Add('install')
   $install.ArgumentList.Add($package)
@@ -418,6 +426,7 @@ try {
   $installProcess = $null
   if (-not (Test-Path (Join-Path $project '.pi\settings.json'))) { throw 'Pi did not write project-local package settings.' }
 
+  $failurePhase = 'pi-rpc-start'
   $start = [System.Diagnostics.ProcessStartInfo]::new($PiPath)
   foreach ($argument in @('--mode', 'rpc', '--approve', '--name', 'AGENT_BaobabSection23_1', '--session-dir', $sessions, '--session', $smallFixture, '--offline', '--no-mcp', '--no-context-files')) { $start.ArgumentList.Add($argument) }
   $start.WorkingDirectory = $project
@@ -434,6 +443,7 @@ try {
   $state = Invoke-RpcCommand @{ type = 'get_state' }
   Assert-True $state.success 'Installed Pi did not start in isolated RPC mode.'
 
+  $failurePhase = 'pairing-and-session-boundary-scenarios'
   $cancelDialog = Start-PairPrompt
   $cancelCode = [regex]::Match($cancelDialog.message, 'One-time code: ([A-F0-9-]+)').Groups[1].Value
   Assert-True ($cancelCode.Length -gt 0) 'Pi did not display its one-time code in the confirmation request.'
@@ -510,66 +520,95 @@ try {
 
   $scriptSucceeded = $true
 } catch {
-  $failureMessage = Redact-Diagnostic $_.Exception.Message
-  $diagnostics = @()
-  if ($rpcStderrTask -and $rpcStderrTask.IsCompleted) { $diagnostics += (Redact-Diagnostic $rpcStderrTask.Result) }
-  if ($installOutputTask -and $installOutputTask.IsCompleted) { $diagnostics += (Redact-Diagnostic $installOutputTask.Result) }
-  if ($installErrorTask -and $installErrorTask.IsCompleted) { $diagnostics += (Redact-Diagnostic $installErrorTask.Result) }
-  if ($diagnostics.Count -gt 0) { $failureMessage += "`n" + ($diagnostics -join "`n") }
+  $failureMessage = "scenario failure at $failurePhase ($($_.Exception.GetType().Name))"
+  $scriptSucceeded = $false
 } finally {
   if ($piProcess) {
-    if (-not $piProcess.HasExited) {
-      try { $piProcess.StandardInput.Close() } catch { }
-      if (-not $piProcess.WaitForExit(5000)) {
-        $piProcess.Kill()
+    try {
+      if (-not $piProcess.HasExited) {
+        try { $piProcess.StandardInput.Close() } catch { }
         if (-not $piProcess.WaitForExit(5000)) {
-          $scriptSucceeded = $false
-          $failureMessage = "Owned Pi process $($piProcess.Id) did not exit after shutdown and termination requests."
+          $piProcess.Kill()
+          if (-not $piProcess.WaitForExit(5000)) { Add-CleanupFailure 'pi_process_did_not_exit' }
         }
       }
-    }
-    $piProcess.Dispose()
+    } catch { Add-CleanupFailure 'pi_process_shutdown_error' }
+    try { $piProcess.Dispose() } catch { Add-CleanupFailure 'pi_process_dispose_error' }
   }
   if ($installProcess) {
-    if (-not $installProcess.HasExited) {
-      $installProcess.Kill()
-      if (-not $installProcess.WaitForExit(5000)) {
-        $scriptSucceeded = $false
-        $failureMessage = "Owned Pi install process $($installProcess.Id) did not exit after termination."
+    try {
+      if (-not $installProcess.HasExited) {
+        $installProcess.Kill()
+        if (-not $installProcess.WaitForExit(5000)) { Add-CleanupFailure 'pi_install_process_did_not_exit' }
       }
-    }
-    $installProcess.Dispose()
+    } catch { Add-CleanupFailure 'pi_install_process_shutdown_error' }
+    try { $installProcess.Dispose() } catch { Add-CleanupFailure 'pi_install_process_dispose_error' }
   }
-  $http.Dispose()
-  if (Test-Path $testRoot) {
-    try { Save-ProcessInventory $processAfterPath } catch { $failureMessage = Redact-Diagnostic $_.Exception.Message; $scriptSucceeded = $false }
-    $ownedProcessRecords | Export-Csv -LiteralPath (Join-Path $testRoot 'owned-processes.csv') -NoTypeInformation -Encoding utf8
-    $result = if ($scriptSucceeded) { 'PASS' } else { 'FAIL: ' + $failureMessage }
-    Set-Content -LiteralPath (Join-Path $testRoot 'result.txt') -Value $result -Encoding utf8
+  try { $http.Dispose() } catch { Add-CleanupFailure 'http_dispose_error' }
+  try {
+   if (Test-Path -LiteralPath $testRoot -PathType Container) {
+    try { Save-ProcessInventory $processAfterPath } catch { Add-CleanupFailure 'process_inventory_failed' }
+    try { $ownedProcessRecords | Export-Csv -LiteralPath (Join-Path $testRoot 'owned-processes.csv') -NoTypeInformation -Encoding utf8 } catch { Add-CleanupFailure 'owned_process_record_failed' }
+    $scenarioOutcome = if ($failureMessage) { 'FAIL' } else { 'PASS' }
     try {
       New-Item -ItemType Directory -Force -Path $evidencePath | Out-Null
-      if ($scriptSucceeded) {
-        Copy-Item -LiteralPath $processBeforePath,$processAfterPath,(Join-Path $testRoot 'owned-processes.csv'),(Join-Path $testRoot 'result.txt') -Destination $evidencePath
-      } else {
-        if ($failureMessage) { Set-Content -LiteralPath $failurePath -Value $failureMessage -Encoding utf8 }
-        Copy-Item -LiteralPath $testRoot -Destination $evidencePath -Recurse -Force
+      $allowlistedEvidence = @($processBeforePath, $processAfterPath, (Join-Path $testRoot 'owned-processes.csv'))
+      foreach ($path in $allowlistedEvidence) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Copy-Item -LiteralPath $path -Destination $evidencePath -Force }
       }
     } catch {
-      $failureMessage = Redact-Diagnostic $_.Exception.Message
-      $scriptSucceeded = $false
+      Add-CleanupFailure 'external_evidence_write_failed'
     }
-    if (-not $KeepTemporaryFiles -and $scriptSucceeded -and (Test-Path -LiteralPath $testRoot)) {
-      $resolvedTemporaryRoot = (Resolve-Path -LiteralPath $testRoot).Path
-      if (Test-OwnedTemporaryRoot $resolvedTemporaryRoot) {
-        Remove-Item -LiteralPath $resolvedTemporaryRoot -Recurse -Force
+    if (-not $KeepTemporaryFiles -and $scriptSucceeded) {
+      try {
+        $resolvedTemporaryRoot = (Resolve-Path -LiteralPath $testRoot -ErrorAction Stop).Path
+        if (Test-OwnedTemporaryRoot $resolvedTemporaryRoot) { Remove-Item -LiteralPath $resolvedTemporaryRoot -Recurse -Force -ErrorAction Stop }
+        else { Add-CleanupFailure 'temporary_root_ownership_check_failed' }
+      } catch { Add-CleanupFailure 'temporary_root_cleanup_failed' }
+    }
+    $scriptSucceeded = ($scenarioOutcome -eq 'PASS' -and $cleanupFailures.Count -eq 0)
+    $formatResult = {
+      if ($scriptSucceeded) { return 'PASS' }
+      $parts = [System.Collections.Generic.List[string]]::new()
+      if ($failureMessage) { $parts.Add($failureMessage) }
+      if ($cleanupFailures.Count -gt 0) { $parts.Add('cleanup/evidence failure: ' + ($cleanupFailures -join ',')) }
+      if ($parts.Count -eq 0) { $parts.Add('unspecified_failure') }
+      return 'FAIL: ' + ($parts -join '; ')
+    }
+    $finalResult = & $formatResult
+    if (Test-Path -LiteralPath $testRoot -PathType Container) {
+      try { Set-Content -LiteralPath (Join-Path $testRoot 'result.txt') -Value $finalResult -Encoding utf8 } catch { Add-CleanupFailure 'local_result_write_failed' }
+    }
+    $scriptSucceeded = ($scenarioOutcome -eq 'PASS' -and $cleanupFailures.Count -eq 0)
+    $finalResult = & $formatResult
+    $externalResult = Join-Path $evidencePath 'result.txt'
+    $pendingResult = Join-Path $evidencePath ('.result-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+      if (Test-Path -LiteralPath $externalResult) { throw 'result_path_already_exists' }
+      Set-Content -LiteralPath $pendingResult -Value $finalResult -Encoding utf8
+      Move-Item -LiteralPath $pendingResult -Destination $externalResult -ErrorAction Stop
+    } catch {
+      Add-CleanupFailure 'final_result_publish_failed'
+      if (Test-Path -LiteralPath $testRoot -PathType Container) {
+        try { Set-Content -LiteralPath (Join-Path $testRoot 'result.txt') -Value (& $formatResult) -Encoding utf8 } catch {
+          Add-CleanupFailure 'local_final_result_write_failed'
+          try { Remove-Item -LiteralPath (Join-Path $testRoot 'result.txt') -Force -ErrorAction Stop } catch { Add-CleanupFailure 'stale_local_result_removal_failed' }
+        }
+      }
+      if (Test-Path -LiteralPath $pendingResult -PathType Leaf) {
+        try { Remove-Item -LiteralPath $pendingResult -Force -ErrorAction Stop } catch { Add-CleanupFailure 'pending_result_cleanup_failed' }
       }
     }
-  }
+   } else {
+    Add-CleanupFailure 'temporary_root_missing_or_unreadable'
+    }
+  } catch { Add-CleanupFailure 'finalization_failed' }
 }
 
 if ($scriptSucceeded) {
   Write-Host "Pi session boundary functional checks passed. Process evidence: $evidencePath"
 } else {
-  if ($failureMessage) { throw $failureMessage }
-  throw "Pi session boundary checks failed. Evidence: $evidencePath"
+  $summary = if ($failureMessage) { $failureMessage } else { 'Pi session boundary checks failed.' }
+  if ($cleanupFailures.Count -gt 0) { $summary += "`nCleanup/evidence failures: " + ($cleanupFailures -join '; ') }
+  throw "$summary Evidence: $evidencePath"
 }
