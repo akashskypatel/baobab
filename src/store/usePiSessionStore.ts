@@ -1,7 +1,22 @@
 import { create } from 'zustand';
-import type { PiCandidateBranch, PiCandidateSet, PiCandidateSetEvent, PiPairingClaim, PiSessionSnapshot } from '../types/piSession';
+import type { PiCandidateBranch, PiCandidateSet, PiCandidateSetEvent, PiPairingClaim, PiSessionSnapshot, SessionRevision } from '../types/piSession';
 
 export type PiSessionConnection = 'unpaired' | 'connecting' | 'connected' | 'disconnected' | 'expired' | 'revoked';
+
+export function sessionRevisionFromState(state: Pick<PiSessionState, 'capability' | 'pairingId' | 'bridgeId' | 'sessionId' | 'pairEpoch' | 'connection' | 'snapshot'>): SessionRevision | null {
+  const { snapshot } = state;
+  if (!state.capability || !state.pairingId || !state.bridgeId || !state.sessionId || !state.pairEpoch || !snapshot ||
+      snapshot.pairingId !== state.pairingId || snapshot.bridgeId !== state.bridgeId ||
+      snapshot.sessionId !== state.sessionId || snapshot.pairEpoch !== state.pairEpoch ||
+      (state.connection !== 'connecting' && state.connection !== 'connected' && state.connection !== 'disconnected')) return null;
+  return {
+    sessionId: state.sessionId,
+    pairEpoch: state.pairEpoch,
+    visibleEntryId: snapshot.state === 'sync_limited' ? null : snapshot.entries[snapshot.entries.length - 1]?.id ?? null,
+    sequence: snapshot.sequence,
+    connectionState: state.connection,
+  };
+}
 
 interface PiSessionState {
   capability: string | null;

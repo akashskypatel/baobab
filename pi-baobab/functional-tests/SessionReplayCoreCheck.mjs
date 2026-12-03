@@ -34,7 +34,8 @@ const replayEffect = one(component.body.statements.flatMap((node) => {
 
 const storeExports = {};
 compileFunction(transpile(readFileSync(storePath, 'utf8')), ['exports', 'require'])(storeExports, createRequire(storePath));
-const { usePiSessionStore } = storeExports;
+const { usePiSessionStore, sessionRevisionFromState } = storeExports;
+assert.equal(typeof sessionRevisionFromState, 'function', 'session revision producer export');
 const state = usePiSessionStore.getState;
 const effectSource = transpile(`${snapshotComparator.getText(panel)}\nfunction invokeReplay() { return (${replayEffect.getText(panel)})(); }`);
 const startReplay = compileFunction(`${effectSource}\nreturn invokeReplay();`, [
@@ -53,6 +54,7 @@ const pair = { pairingId: 'A', bridgeId: 'X', sessionId: 'S', pairEpoch: 'E1' };
 const claim = { ...pair, capability: 'fixture-only', expiresAt: 100_000, scope: 'visible-branch-and-turn-text' };
 const snapshot = { ...pair, protocolVersion: 1, sequence: 8, state: 'idle', entryCount: 1,
   entries: [{ id: 'V8', parentId: null, role: 'user', text: 'synthetic visible entry' }] };
+assert.equal(sessionRevisionFromState(state()), null, 'revision absent before pairing and snapshot');
 const candidate = { ...pair, type: 'candidate', setId: 'set', setGeneration: 1, baseEntryId: 'V8', snapshotSequence: 8,
   branchId: 'branch', branchIndex: 0, branchCount: 1, branchSequence: 0, setState: 'active', state: 'pending',
   setStopRequested: false, outputExpired: false, cancelRequested: false,
@@ -78,15 +80,23 @@ let stopA;
 let stopB;
 try {
   state().setPairing(claim);
+  assert.equal(sessionRevisionFromState(state()), null, 'revision absent before accepted replay snapshot');
   stopA = start();
   const first = streams[0];
   assert.equal(state().connection, 'connecting');
   receive(first, snapshot);
+  assert.deepEqual(sessionRevisionFromState(state()), {
+    sessionId: 'S', pairEpoch: 'E1', visibleEntryId: 'V8', sequence: 8, connectionState: 'connected',
+  }, 'revision reflects accepted current replay');
+  assert.equal(sessionRevisionFromState({ ...state(), capability: null }), null, 'revision requires active pairing capability');
   assert.equal(state().connection, 'connected');
   first.resolve();
   await tick();
   assert.equal(streams.length, 2);
   assert.equal(state().connection, 'disconnected');
+  assert.deepEqual(sessionRevisionFromState(state()), {
+    sessionId: 'S', pairEpoch: 'E1', visibleEntryId: 'V8', sequence: 8, connectionState: 'disconnected',
+  }, 'same-pair retry retains cached revision as disconnected until replay');
   assert.ok(state().error);
   const retry = streams[1];
   const beforeReplay = state();
@@ -102,6 +112,7 @@ try {
   receive(retry, structuredClone(snapshot));
   assert.equal(state().snapshot, snapshot);
   assert.equal(state().connection, 'connected');
+  assert.equal(sessionRevisionFromState(state())?.connectionState, 'connected', 'equivalent replay restores connected revision');
   assert.equal(state().error, null);
   passed.push('equivalent_replay_clears_transport_warning');
   retry.deliver(candidate);
@@ -116,6 +127,7 @@ try {
   passed.push('candidate_warning_changes_only_on_accepted_event');
 
   receive(retry, { ...snapshot, sequence: 9, state: 'sync_limited', entryCount: 201, entries: [] });
+  assert.equal(sessionRevisionFromState(state())?.visibleEntryId, null, 'sync-limited revision hides visible entry');
   assert.equal(state().error, 'This active branch exceeds the sync limit.');
   assert.equal(state().candidateSet, null);
   passed.push('newer_replay_updates_notice_and_invalidates_candidate');
@@ -128,8 +140,10 @@ try {
   assert.equal(state().connection, 'revoked');
   assert.equal(state().snapshot, null);
   assert.equal(state().capability, null);
+  assert.equal(sessionRevisionFromState(state()), null, 'revoked pairing has no revision');
   const replacement = { ...claim, pairingId: 'B', pairEpoch: 'E2', capability: 'replacement-fixture' };
   state().setPairing(replacement);
+  assert.equal(sessionRevisionFromState(state()), null, 'replacement clears revision before its replay');
   const pendingReplacement = state();
   receive(interrupted, { ...snapshot, sequence: 10 });
   interrupted.deliver(candidate);
@@ -141,6 +155,9 @@ try {
   receive(streams[3], { ...snapshot, pairingId: replacement.pairingId, pairEpoch: replacement.pairEpoch });
   assert.equal(state().connection, 'connected');
   assert.equal(state().snapshot?.pairEpoch, 'E2');
+  receive(streams[3], { ...snapshot, pairingId: replacement.pairingId, pairEpoch: replacement.pairEpoch,
+    sequence: 9, entryCount: 0, entries: [] });
+  assert.equal(sessionRevisionFromState(state())?.visibleEntryId, null, 'accepted empty snapshot has no visible entry');
   passed.push('revoke_during_replay_and_replace');
 
   streams[3].reject(new SyntheticApiError(410));
@@ -148,6 +165,7 @@ try {
   assert.equal(state().connection, 'expired');
   assert.equal(state().snapshot, null);
   assert.equal(state().capability, null);
+  assert.equal(sessionRevisionFromState(state()), null, 'expired pairing has no revision');
   passed.push('expired_transport_clears_pairing');
 } finally {
   stopB?.();
