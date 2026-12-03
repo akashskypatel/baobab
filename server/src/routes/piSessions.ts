@@ -1171,6 +1171,16 @@ export async function piSessionRoutes(
         startedAt: branch.startedAt,
         cancelRequested: branch.cancelRequested,
         errorCode: branch.errorCode,
+        ...(branch.state === 'error' && branch.startedAt !== null && branch.errorCode ? {
+          failureRecord: {
+            operationId: sha256(`baobab.failure-record.v1:${pair.pairEpoch}:${set.generation}:${branch.branchId}`),
+            attempt: 1,
+            class: branch.errorCode,
+            retryable: false,
+            partialRef: null,
+            terminalReason: 'no_automatic_retry',
+          },
+        } : {}),
       })),
     });
   });
