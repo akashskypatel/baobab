@@ -6,7 +6,7 @@
 
 ## First increment and blocker
 
-The first safe increment is contract preparation for `boundaries` and `inventory`, with the downstream `engine` and `capacity` interfaces represented below for consumer review. There is also an existing narrow inventory/preflight check ready for separate approval, described under “Reference input preflight.” No live `RuntimeIdentity` producer exists in this checkout. A sound producer must bind the configured endpoint and live server instance to the actually loaded model, tokenizer, and active adapter/configuration. Source currently has no attestation source for those facts. A local path, configured model name, server `/v1/models` alias, or historical run cannot supply that binding. Implementing a producer or allowing an identity-shaped caller object to enable support would claim trust the source cannot establish.
+The first safe increment is contract preparation for `boundaries` and `inventory`, with the downstream `engine` and `capacity` interfaces represented below for consumer review. The existing focused inventory helper check has passed its six synthetic cases, as recorded under “Reference input preflight.” No live `RuntimeIdentity` producer exists in this checkout. A sound producer must bind the configured endpoint and live server instance to the actually loaded model, tokenizer, and active adapter/configuration. Source currently has no attestation source for those facts. A local path, configured model name, server `/v1/models` alias, or historical run cannot supply that binding. Implementing a producer or allowing an identity-shaped caller object to enable support would claim trust the source cannot establish.
 
 This packet therefore proposes shapes and examples only. All values containing `fixture:` or `example.invalid` are synthetic. No model, server, endpoint, hardware, or provider was accessed. Existing sequential text behavior remains unchanged.
 
@@ -26,7 +26,7 @@ Concrete **demonstrated transport** already documented in `INTERFACE.md`: the Pi
 }
 ```
 
-Rejected example: same operation with `transport.origin = "http://0.0.0.0:3001"` or an unrecognized `component-boundary:v1` record version. Reject before sending credentials or session content as `boundary_not_allowed` / `contract_version_mismatch`; the latter labels are proposed boundary errors, not observed route errors. A non-loopback origin violates the documented local-service boundary.
+Rejected example: same operation with `transport.origin = "http://0.0.0.0:3001"` or unsupported record version `component-boundary:v9`. Reject before sending credentials or session content as `boundary_not_allowed` / `contract_version_mismatch`; the latter labels are proposed boundary errors, not observed route errors. A non-loopback origin violates the documented local-service boundary.
 
 Proposed **TS/Python worker contract**, not demonstrated transport:
 
@@ -166,19 +166,19 @@ Remaining reviewable lifecycle details: the registered fields have no unique res
 
 ## Reference input preflight
 
-This is an independent inventory slice; the RuntimeIdentity trust blocker does not block path/file preflight. `functional-tests/ReferenceInputPreflight.ps1` defines `Assert-UsableReferenceInputFile`. `PiCandidateBoundary.ps1` dot-sources it at line 17 and, in full-model mode, checks the selected `-LlamaServerPath` and `-ModelPath` before hash validation and before starting the server. It separately tests the selected `-ChatTemplatePath` and pinned hash. These CLI parameters are the existing configurable inventory/preflight surface for that test runner; they do not supply product lifecycle configuration. Its no-model modes skip those model inputs. `ReferenceInputPreflightCheck.ps1` dot-sources the helper and has no other repository caller; no execution result for this focused check was found in the reviewed SRS evidence.
+This is an independent inventory slice; the RuntimeIdentity trust blocker does not block path/file preflight. `functional-tests/ReferenceInputPreflight.ps1` defines `Assert-UsableReferenceInputFile`. `PiCandidateBoundary.ps1` dot-sources it at line 17 and, in full-model mode, checks the selected `-LlamaServerPath` and `-ModelPath` before hash validation and before starting the server. It separately tests the selected `-ChatTemplatePath` and pinned hash. These CLI parameters are the existing configurable inventory/preflight surface for that test runner; they do not supply product lifecycle configuration. Its no-model modes skip those model inputs. `ReferenceInputPreflightCheck.ps1` dot-sources the helper and has no other repository caller. The focused check passed on 2026-12-02, as recorded below.
 
 The helper rejects blank/missing paths, directories, empty files, and files that cannot be opened/read. It opens with read access and shared-read, reads one byte, then closes. The caller separately verifies exact model/template SHA-256. This does not validate PE executable format, GGUF structure, tokenizer compatibility, or a live server's actually loaded inputs. It is test-runner preparation, not product configuration support. No configurable path setting or consumer of such a setting was found in the application source. SRS ARC-018 also records that the specified directory differs from the installed executable path and remains in progress.
 
 Narrow inventory verification surface: use the existing configurable runner parameters to check each selected server/model/template path before the runner starts a server; the full runner also checks model/template digests. Keep ARC-018 product path configuration and persistent/user-facing lifecycle support open until an actual application consumer and config owner exist. The helper alone does not validate tokenizer path/identity, model format, executable format, active server association, or training input compatibility.
 
-The focused functional check is source-ready for approval as a **synthetic helper check only**. Exact command (not run):
+The focused functional check was executed once as a **synthetic helper check only**. Exact command:
 
 ```powershell
 & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -File .\pi-baobab\functional-tests\ReferenceInputPreflightCheck.ps1
 ```
 
-It creates a GUID-named `AGENT-reference-input-check-*` directory under `$env:TEMP`, writes tiny synthetic files, checks valid/missing/directory/empty/blank/locked cases, and removes the files and directory in `finally`. One PowerShell process exits after the check. It uses no model, network, port, GPU, or shared host reservation. Expected duration is one short local process; no measured duration is claimed. Evidence would be source-backed synthetic helper behavior only, not ARC-018 configured-path acceptance or actual model/executable compatibility. The command requires explicit execution approval.
+It created a GUID-named `AGENT-reference-input-check-*` directory under `$env:TEMP`, wrote tiny synthetic files, checked valid/missing/directory/empty/blank/locked cases, and removed the files and directory in `finally`. The process exited 0 with output `Reference input preflight synthetic checks passed.` in 2.4292575 seconds. The `finally` block disposed the locked-file handle and removed its own fixtures and temp root; no separate post-run filesystem probe was made. It used no model, network, port, GPU, or shared host reservation. Evidence is synthetic helper behavior only, not ARC-018 configured-path acceptance or actual model/executable compatibility.
 
 Reviewed-source SHA-256 pins: `ReferenceInputPreflight.ps1` `D6666D1C70ADC409C6E3359FD7D5032919EA6B2D42CEB88EDB3F835DBFCF45A4`; `ReferenceInputPreflightCheck.ps1` `03B65E21A75E407308686E1BBE01DC05CC491DFA95CE22FD51431AE1C4C98B17`; `PiCandidateBoundary.ps1` `C4C32356E85B79768DD1E84BD9B6EE919289C7F6ECE6DAD72C8C7182484D8F39`; `src/extension.ts` `2F7B472BAE19F76445AC7CFFC046EC670230368F55EE0C62F9145B11805C8392`; `docs/INTERFACE.md` `EA011646022B88D221AA23439930CE270645CEF9300298975CE678F884B2FCEF`.
 
@@ -214,7 +214,7 @@ Only the one approved focused helper-check command was executed. No build, integ
 
 ## Source-only work that can advance without live RuntimeIdentity
 
-- **Inventory:** use the existing configurable `PiCandidateBoundary.ps1` inputs as the narrow runner-level preflight surface. Keep product path settings and lifecycle support open until a real application consumer/config owner exists. The currently proposed synthetic helper check is not actual installed-input verification.
+- **Inventory:** use the existing configurable `PiCandidateBoundary.ps1` inputs as the narrow runner-level preflight surface. Keep product path settings and lifecycle support open until a real application consumer/config owner exists. The passed synthetic helper check is not actual installed-input verification.
 - **Bench:** map existing gBench r4 records to a proposed `BenchmarkRun` source contract, compare recorded conditions against EVL-017/018, and classify r4 as a serving sample rather than a baseline. Do not rerun gBench or synthesize a baseline.
 - **Metrics:** draft `Measurement v1` units/nullability for PRF-001–012; distinguish observed values from unavailable values and model capability from serving performance. Keep thresholds open until matched repeat measurements exist.
 
@@ -232,17 +232,6 @@ These are source/document review proposals only. No code, benchmark, or live inv
 8. Invalidate on server restart, endpoint remap, model/tokenizer/adapter/config change, and expose only the minimum opaque identity consumers require.
 
 These are prerequisites, not claims that the current stack can meet them without more source and runtime evidence.
-
-## Local review candidate scope
-
-No staging or commit occurred. If Main approves a local documentation commit after review, the exact candidate is this packet only:
-
-```powershell
-git add -- pi-baobab/docs/RUNTIME-INFERENCE-CONTRACT-REVIEW.md
-git commit -m "docs: clarify runtime and inference contract review"
-```
-
-Keep `RUNTIME-INFERENCE-TODO.md` outside the merge candidate. No shared epic artifact, ticket, source code, SRS tracker, or test file is in this candidate.
 
 ## Additional-engine deferral
 
