@@ -1,7 +1,7 @@
 function Assert-UsableReferenceInputFile {
   param(
     [Parameter(Mandatory = $true)][string]$InputName,
-    [AllowEmptyString()][Parameter(Mandatory = $true)][string]$Path
+    [AllowNull()][AllowEmptyString()][Parameter(Mandatory = $true)][string]$Path
   )
 
   if ([string]::IsNullOrWhiteSpace($Path)) {
@@ -38,4 +38,26 @@ function Assert-UsableReferenceInputFile {
   if ($failure) { throw "$InputName file is missing or unreadable." }
   if ($length -eq 0) { throw "$InputName file is empty." }
   if ($firstByte -lt 0) { throw "$InputName file cannot be read." }
+}
+
+function Assert-ApprovedCandidateInputs {
+  param(
+    [AllowNull()][AllowEmptyString()][string]$LlamaServerPath,
+    [AllowNull()][AllowEmptyString()][string]$ModelPath,
+    [AllowNull()][AllowEmptyString()][string]$ChatTemplatePath
+  )
+
+  Assert-UsableReferenceInputFile -InputName 'llama-server executable' -Path $LlamaServerPath
+  Assert-UsableReferenceInputFile -InputName 'converted F16 model' -Path $ModelPath
+  Assert-UsableReferenceInputFile -InputName 'reviewed generic base-text template' -Path $ChatTemplatePath
+
+  $modelSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $ModelPath).Hash
+  if ($modelSha256 -ne '865C522D53F5E84C0A79B39789F43E829023F3D6DEA9D92F5DAD7451CBAC7E5A') {
+    throw 'The model file is not the approved converted F16 output.'
+  }
+  $templateSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $ChatTemplatePath).Hash
+  if ($templateSha256 -ne 'AD5F8CB5867ACAB6983E73AA1E4CB14272D43ECF81F8B69B32A2483FEA15C05B') {
+    throw 'The chat template is not the reviewed generic base-text template.'
+  }
+  [pscustomobject]@{ ModelSha256 = $modelSha256; TemplateSha256 = $templateSha256 }
 }

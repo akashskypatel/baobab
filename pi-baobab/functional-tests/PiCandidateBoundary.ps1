@@ -7,6 +7,7 @@ param(
   [string]$ModelId = 'google/gemma-2b',
   [int]$LlamaPort = 9931,
   [ValidateRange(1, 32)][int]$OutputTokens = 32,
+  [switch]$PreflightOnly,
   [switch]$KeepTemporaryFiles,
   [switch]$ControlsOnly,
   [switch]$SyntheticStreamingOnly,
@@ -15,6 +16,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReferenceInputPreflight.ps1')
+if ($PreflightOnly) {
+  try {
+    if ($ControlsOnly -or $SyntheticStreamingOnly -or $PartialOutputFailureOnly) {
+      throw '-PreflightOnly cannot be combined with -ControlsOnly, -SyntheticStreamingOnly, or -PartialOutputFailureOnly.'
+    }
+    $inputDigests = Assert-ApprovedCandidateInputs -LlamaServerPath $LlamaServerPath -ModelPath $ModelPath -ChatTemplatePath $ChatTemplatePath
+    [Console]::Out.WriteLine("Selected server file is readable; model_sha256=$($inputDigests.ModelSha256); template_sha256=$($inputDigests.TemplateSha256).")
+    exit 0
+  } catch {
+    [Console]::Error.WriteLine("Reference input preflight failed: $($_.Exception.Message)")
+    exit 1
+  }
+}
 $script:deadline = [DateTime]::UtcNow.AddMinutes(15)
 $script:tempRoot = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP ('baobab-pi-candidate-' + [guid]::NewGuid().ToString('N'))))
 $script:tempPrefix = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
@@ -1895,11 +1909,7 @@ try {
   Assert-True (Test-Path -LiteralPath $PiPath) 'The installed Pi executable was not found.'
   Assert-True ($OutputTokens -ge 1 -and $OutputTokens -le 32) 'OutputTokens must be between 1 and 32.'
   if (-not $ControlsOnly -and -not $SyntheticStreamingOnly -and -not $PartialOutputFailureOnly) {
-    Assert-UsableReferenceInputFile -InputName 'llama-server executable' -Path $LlamaServerPath
-    Assert-UsableReferenceInputFile -InputName 'converted F16 model' -Path $ModelPath
-    Assert-True (Test-Path -LiteralPath $ChatTemplatePath) 'The reviewed generic base-text template was not found.'
-    Assert-Equal (Get-FileHash -Algorithm SHA256 -LiteralPath $ModelPath).Hash '865C522D53F5E84C0A79B39789F43E829023F3D6DEA9D92F5DAD7451CBAC7E5A' 'The model file is not the approved converted F16 output.'
-    Assert-Equal (Get-FileHash -Algorithm SHA256 -LiteralPath $ChatTemplatePath).Hash 'AD5F8CB5867ACAB6983E73AA1E4CB14272D43ECF81F8B69B32A2483FEA15C05B' 'The chat template is not the reviewed generic base-text template.'
+    $null = Assert-ApprovedCandidateInputs -LlamaServerPath $LlamaServerPath -ModelPath $ModelPath -ChatTemplatePath $ChatTemplatePath
     $availableMemoryBytes = [int64](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1024
     Assert-True ($availableMemoryBytes -ge 8GB) 'The CPU-only F16 check requires at least 8 GiB of free system memory.'
     $script:freeMemoryBytes = $availableMemoryBytes
