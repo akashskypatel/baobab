@@ -36,6 +36,40 @@ These records prove one bounded model load, alias listing and raw completion for
 
 The gBench r4 run used the same historical loopback endpoint, one slot, context 512, alias `google/gemma-2b`, CPU execution, and generic base-text template. gBench used the local HF snapshot above for tokenizer/client metadata. The server was not started by gBench and its parser/launch settings were not known to the client metadata. The run recorded 12/12 measured requests, 192 measured output tokens, plus two warmups. It is a serving-compatibility sample, not a performance baseline or live RuntimeIdentity. See `AGENT_gbench-gemma2b-endpoint-20261126-r4_result.txt` SHA-256 `213CA8FACB0F290C4C532BDD02380AE1AFEB2BDE5170FC856BE86AEFD99908F1`.
 
+## Retained gBench r4 provenance and metric evidence
+
+Read-only review on 2026-12-03 examined only existing r4 report/status/metadata/result files and read the local gBench Git revision/status. No benchmark, provider, server, model, or dataset execution occurred; no model or dataset contents were read. The retained artifacts are:
+
+| Artifact | Locator | SHA-256 | Evidence role and limit |
+|---|---|---|---|
+| Run report | `C:\Users\Akash\.codex\evidence\AGENT_gbench-gemma2b-endpoint-20261126-r4_result.txt` | `213CA8FACB0F290C4C532BDD02380AE1AFEB2BDE5170FC856BE86AEFD99908F1` | Derived narrative report; not the raw performance JSON. |
+| Launcher status | `C:\Users\Akash\.codex\evidence\AGENT_gbench-gemma2b-endpoint-20261126-r4_status.json` | `36BF8632CCB68240553F1045E80F8FBF446AD68D86C7748EECE35C0B42E58D74` | Launcher lifecycle, counts, elapsed time, and cleanup assertions. |
+| gBench metadata | `C:\Users\Akash\.codex\evidence\AGENT_gbench-gemma2b-endpoint-20261126-r4_results\11-26-114131\metadata.json` | `95FACEC72D67AAECC6DF2AC605717CCC65732556DD87BE763045E18B8475BD44` | Run settings and partial provenance. |
+| gBench summary | `C:\Users\Akash\.codex\evidence\AGENT_gbench-gemma2b-endpoint-20261126-r4_results\11-26-114131\summary.json` | `2EE836F35FB895B64FA00A99D9923D44ED6A728A93A32CF132D9AC2245C706C9` | Aggregated configuration and metric validity summary. |
+| Per-model performance record | `C:\Users\Akash\.codex\evidence\AGENT_gbench-gemma2b-endpoint-20261126-r4_results\11-26-114131\performance\serve_F__Users_Akash_Documents_huggingface_hub_models--google--gemma-2b_snapshots_9cf48e52b224239de00d483ec8eb84fb8d0f3a3a_remote-endpoint_b1~176322a593ef6bb221a02e5970bf780a59d940db17274512e77b1a1d2c8ff818.json` | `B511B20388135B8DDF77FB90DBC1E87C1B808711202648A906B60CD676BB5BA0` | Retained per-request metric samples and workload metadata; no prompt or generated response text. This is the strongest `rawResultRef` candidate for performance metrics, not a raw conversation/output capture. |
+
+### Run revision and incomplete provenance
+
+The saved metadata records gBench base commit `d3e4283162d6c34353fa933284135d2a7ef3b9fe` and `dirty: true`. The current `D:\Projects\gbench` checkout has the same HEAD commit but a dirty worktree (eight modified tracked files and one untracked test). Therefore, the pinned base revision matches, but the commit alone does not identify the exact dirty source tree used by r4. The r4 report names three local patch hashes and a later patch bundle; these references do not establish a source-tree snapshot at the run boundary.
+
+Metadata records preset `quick`, text-only mode, served alias `google/gemma-2b` from `--served-model-id`, endpoint `http://127.0.0.1:9931/v1`, a cached HF tokenizer/model revision `9cf48e52b224239de00d483ec8eb84fb8d0f3a3a`, dataset `random`, no dataset path, and `content_hashed: false`. It records the llama server was not started by gBench; engine version, selected GPUs, parallelism, `eval_limit`, task identifiers, scoring version, and complete rights provenance are absent/unpinned. The model cache revision is client metadata, not server-tokenizer identity or a server-loaded model digest. The report/log identify the F16 GGUF and generic template used by the launcher, but this benchmark metadata does not bind the loaded model digest or template bytes to the gBench run.
+
+The load shape is batch size 1, requested input length 128 tokens, actual templated input 167 tokens (39 template tokens), output length 16, context 512, 12 prompts per batch, one measured iteration, and one configured warmup iteration. The launcher/status and server log show two warmup requests plus 12 measured requests (14 server completions total). Preserve the distinction between one warmup iteration and two warmup requests.
+
+### Metric values and limits
+
+| Measurement | Recorded value | Interpretation |
+|---|---:|---|
+| Measured requests | 12 completed, 0 failed, 0 empty; 16 output tokens each (192 total) | One configuration, one iteration. |
+| Total server completions | 14 with 16 output tokens each (224 total) | Two warmups plus 12 measured requests. |
+| Time to first token | P50 299.913 ms, n=12 | Summary marks P50 invalid; required n=20. Do not use as a valid percentile estimate. |
+| Time per output token | P50 82.578 ms, n=12 | Summary marks P50 invalid; required n=20. |
+| End-to-end duration | P50 1,537.464 ms, n=12 | Summary marks percentile invalid at this sample size. |
+| Inter-chunk latency | P50 82.435 ms, n=180 | Summary marks P50 valid at n=180; P95 and higher percentiles are invalid (P95 requires n=200). Samples remain clustered in one 12-request iteration. |
+| Request/output throughput | 0.648 requests/s; 10.375 tokens/s | One iteration; repeatability and variance are not assessed. |
+
+All measurements are serving-only. The performance JSON retains timing/token arrays but not the input prompts or generated text. The summary/report are derived outputs. The r4 record has no capability score, no base/candidate adapter comparison, no rights evidence reference, and no valid repeated baseline. It must remain partial/incomparable for a complete `BenchmarkRun v1`; do not claim a benchmark baseline or training improvement. A future `Measurement v1` may reference the performance JSON and report unavailable provenance explicitly, but the percentile validity and repeatability limits must remain attached.
+
 ## RuntimeIdentity v1 required before live capability evaluation
 
 RuntimeIdentity v1 proposes `engineVersion`, `modelDigest`, `tokenizerRevision`, `framework`, `device`, and `compatibilityEvidence`. The trusted producer must bind these fields to a canonical endpoint and live server instance, actual loaded model, tokenizer and active adapter/configuration. `endpointIdentity` changes when the server restarts, even at the same URL with the same model, and when adapter, template or other capability-relevant configuration changes. A selected path, a requested alias, `/v1/models`, a local file digest, or historical evidence alone cannot establish the active binding.
