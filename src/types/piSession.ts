@@ -1,5 +1,20 @@
 export type PiSessionState = 'idle' | 'running' | 'sync_limited';
 
+/**
+ * Public revision for an authenticated current pairing after its snapshot is
+ * accepted. `connected` requires reconciliation on the current stream. No
+ * revision exists before snapshot acceptance or after revoke, expiry, or
+ * pairing replacement. See `pi-baobab/functional-tests/session-replay-fixtures.md`
+ * for replay and rejection examples.
+ */
+export interface SessionRevision {
+  sessionId: string;
+  pairEpoch: string;
+  visibleEntryId: string | null;
+  sequence: number;
+  connectionState: 'connecting' | 'connected' | 'disconnected';
+}
+
 export interface PiSessionEntry {
   id: string;
   parentId: string | null;
