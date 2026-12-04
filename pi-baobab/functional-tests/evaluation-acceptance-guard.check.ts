@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { evaluateAcceptanceGate, type EvaluationMetric, type RequiredMetric } from '../src/evaluation-acceptance-guard.ts';
+import { evaluateAcceptanceGate, evaluateAcceptanceGateAcrossBaselines, type EvaluationMetric, type RequiredMetric } from '../src/evaluation-acceptance-guard.ts';
 
 const required: RequiredMetric[] = [
   { id: 'correctness', unit: 'percent', role: 'primary', threshold: 1 },
@@ -104,3 +104,117 @@ assert.deepEqual(invalidDirection, { status: 'blocked', reasons: ['output-tokens
 assert.deepEqual(evaluateAcceptanceGate({ required: directedRequired, baseline: directedBaseline, candidate: [
   directedCandidate[0], { ...directedCandidate[1], unit: 'bytes' },
 ] }), { status: 'blocked', reasons: ['output-tokens:incomparable'] });
+
+// Multiple applicable baselines (EVL-017/EVL-019/EVL-022 scope): the candidate is
+// evaluated against each caller-supplied baseline independently; any failing or
+// incomparable supplied baseline blocks the gate. Labels only attribute output;
+// they do not establish which baselines are applicable, approved, or authorized.
+const approvedAdapterBaseline: EvaluationMetric[] = [
+  { id: 'correctness', status: 'measured', value: 81, unit: 'percent', comparisonKey: 'profile/tasks/rules/limits-v1' },
+  { id: 'general-correctness', status: 'measured', value: 89, unit: 'percent', comparisonKey: 'profile/tasks/rules/limits-v1' },
+];
+// vs base-model: correctness +2 meets threshold, general -1 inside the guard bound.
+// vs approved-adapter: correctness +1 exactly at threshold, general 0.
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required, candidate,
+  baselines: [
+    { label: 'base-model', metrics: baseline },
+    { label: 'approved-adapter', metrics: approvedAdapterBaseline },
+  ],
+}), {
+  status: 'review-required',
+  comparisons: [
+    { label: 'base-model', differences: [
+      { id: 'correctness', value: 2, unit: 'percentage_point' },
+      { id: 'general-correctness', value: -1, unit: 'percentage_point' },
+    ]},
+    { label: 'approved-adapter', differences: [
+      { id: 'correctness', value: 1, unit: 'percentage_point' },
+      { id: 'general-correctness', value: 0, unit: 'percentage_point' },
+    ]},
+  ],
+});
+// Contradiction: the same candidate passes against the base model but exceeds the
+// permitted regression against the approved adapter; the gate blocks and names
+// the failing baseline.
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required, candidate,
+  baselines: [
+    { label: 'base-model', metrics: baseline },
+    { label: 'approved-adapter', metrics: [
+      approvedAdapterBaseline[0],
+      { ...approvedAdapterBaseline[1], value: 92 },
+    ] },
+  ],
+}), { status: 'blocked', reasons: ['approved-adapter:general-correctness:regression'] });
+// A metric missing from one applicable baseline blocks even when the other
+// baseline compares cleanly; the reason identifies the affected baseline.
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required, candidate,
+  baselines: [
+    { label: 'base-model', metrics: baseline },
+    { label: 'approved-adapter', metrics: [approvedAdapterBaseline[0]] },
+  ],
+}), { status: 'blocked', reasons: ['approved-adapter:general-correctness:missing'] });
+// Direction-aware criteria apply per baseline: token efficiency must improve
+// against every supplied baseline, not just the easiest one.
+const preTrainingAdapterBaseline: EvaluationMetric[] = [
+  { id: 'correctness', status: 'measured', value: 80, unit: 'percent', comparisonKey: 'profile/tasks/rules/limits-v1' },
+  { id: 'output-tokens', status: 'measured', value: 460, unit: 'tokens', comparisonKey: 'profile/tasks/rules/limits-v1' },
+];
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required: directedRequired, candidate: directedCandidate,
+  baselines: [
+    { label: 'base-model', metrics: directedBaseline },
+    { label: 'pre-training-adapter', metrics: preTrainingAdapterBaseline },
+  ],
+}), { status: 'blocked', reasons: ['pre-training-adapter:output-tokens:below-threshold'] });
+assert.equal(evaluateAcceptanceGateAcrossBaselines({
+  required: directedRequired, candidate: directedCandidate,
+  baselines: [
+    { label: 'base-model', metrics: directedBaseline },
+    { label: 'pre-training-adapter', metrics: [
+      preTrainingAdapterBaseline[0],
+      { ...preTrainingAdapterBaseline[1], value: 500 },
+    ] },
+  ],
+}).status, 'review-required');
+// A wrong comparison key on one baseline blocks as incomparable even though the
+// other baseline compares cleanly; the reason identifies the affected baseline.
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required, candidate,
+  baselines: [
+    { label: 'base-model', metrics: baseline },
+    { label: 'approved-adapter', metrics: [
+      approvedAdapterBaseline[0],
+      { ...approvedAdapterBaseline[1], comparisonKey: 'other-profile' },
+    ] },
+  ],
+}), { status: 'blocked', reasons: ['approved-adapter:general-correctness:incomparable'] });
+// Criteria-level failures are baseline-independent but still reported per supplied
+// baseline with attribution, e.g. empty criteria against two baselines.
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required: [], candidate,
+  baselines: [
+    { label: 'base-model', metrics: baseline },
+    { label: 'approved-adapter', metrics: approvedAdapterBaseline },
+  ],
+}), { status: 'blocked', reasons: ['base-model:criteria:empty', 'approved-adapter:criteria:empty'] });
+// Empty or duplicate/blank baseline labels fail closed before any comparison.
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({ required, candidate, baselines: [] }), { status: 'blocked', reasons: ['baselines:empty'] });
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({ required, candidate, baselines: [
+  { label: 'base-model', metrics: baseline }, { label: 'base-model', metrics: baseline },
+] }), { status: 'blocked', reasons: ['baselines:duplicate-or-empty-label'] });
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({ required, candidate, baselines: [
+  { label: ' ', metrics: baseline },
+] }), { status: 'blocked', reasons: ['baselines:duplicate-or-empty-label'] });
+// A single supplied baseline produces the same differences as the single-baseline gate.
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required, candidate, baselines: [{ label: 'base-model', metrics: baseline }],
+}), {
+  status: 'review-required',
+  comparisons: [{ label: 'base-model', differences: [
+    { id: 'correctness', value: 2, unit: 'percentage_point' },
+    { id: 'general-correctness', value: -1, unit: 'percentage_point' },
+  ]}],
+});
