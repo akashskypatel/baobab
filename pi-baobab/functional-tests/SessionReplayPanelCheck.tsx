@@ -1,9 +1,11 @@
 import { createRoot } from 'react-dom/client';
+import { useState } from 'react';
 import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck() {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' = 'replay') {
+  setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
     throw new Error('fixture_requires_unpaired_store');
@@ -16,8 +18,9 @@ export async function runSessionReplayPanelCheck() {
   let unexpectedRequests = 0;
   let heartbeatRequests = 0;
   let cancelRequests = 0;
+  const deferredCancel: { resolve?: (response: Response) => void } = {};
   let revokeRequests = 0;
-  let frameRequest = 0;
+  let commitWitness: (() => void) | undefined;
   const passed: string[] = [];
   const encoder = new TextEncoder();
   const identity = { pairingId: 'fixture-pair', bridgeId: 'fixture-bridge', sessionId: 'fixture-session', pairEpoch: 'fixture-epoch' };
@@ -39,6 +42,51 @@ export async function runSessionReplayPanelCheck() {
 
   const host = document.createElement('div');
   const root = createRoot(host);
+  function FixtureRoot() {
+    const [revision, setRevision] = useState(0);
+    commitWitness = () => setRevision((value) => value + 1);
+    return <><PiSessionPanel onClose={() => undefined} /><span data-commit-revision={revision} /></>;
+  }
+  const observeCommit = async () => {
+    const witness = host.querySelector('span[data-commit-revision]');
+    const enqueue = commitWitness;
+    const raw = witness?.getAttribute('data-commit-revision');
+    const previous = raw === undefined || raw === null || !/^(0|[1-9]\d*)$/.test(raw) ? NaN : Number(raw);
+    if (!witness || !enqueue || !Number.isSafeInteger(previous) || previous >= Number.MAX_SAFE_INTEGER) {
+      throw new Error('commit_witness_invalid');
+    }
+    const now = performance.now();
+    const remaining = deadline - now;
+    if (remaining <= 0) throw new Error('commit_total_deadline');
+    const localCap = 3_000;
+    const totalLimited = remaining <= localCap;
+    const timeoutCode = totalLimited ? 'commit_total_deadline' : 'commit_checkpoint_timeout';
+    const limit = now + Math.min(localCap, remaining);
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let observer: MutationObserver | undefined;
+      let settled = false;
+      const finish = (error?: unknown) => {
+        if (settled) return;
+        settled = true;
+        observer?.disconnect();
+        if (timer !== undefined) clearTimeout(timer);
+        if (error !== undefined) reject(error); else resolve();
+      };
+      try {
+        observer = new MutationObserver(() => {
+          if (performance.now() >= limit) return finish(new Error(timeoutCode));
+          if (witness.getAttribute('data-commit-revision') === String(previous + 1)) finish();
+        });
+        observer.observe(witness, { attributes: true, attributeFilter: ['data-commit-revision'] });
+        timer = setTimeout(() => finish(new Error(timeoutCode)), Math.max(0, limit - performance.now()));
+        if (performance.now() >= limit) return finish(new Error(timeoutCode));
+        enqueue();
+      } catch (error) {
+        finish(error);
+      }
+    });
+  };
   const waitFor = async (label: string, predicate: () => boolean) => {
     while (performance.now() < deadline) {
       if (predicate()) return;
@@ -60,6 +108,18 @@ export async function runSessionReplayPanelCheck() {
     await waitFor('disconnect_warning_missing', () => state().connection === 'disconnected' && !!state().error);
     await waitFor('reconnect_stream_missing', () => streams.length === previous + 2);
   };
+  const settleDeferredFailure = async () => {
+    const resolve = deferredCancel.resolve;
+    if (!resolve) throw new Error('deferred_cancel_missing');
+    delete deferredCancel.resolve;
+    let consumed = false;
+    const response = new Response(null, { status: 500 });
+    response.json = async () => { consumed = true; return {}; };
+    resolve(response);
+    await waitFor('deferred_failure_not_consumed', () => consumed);
+    await new Promise<void>((done) => setTimeout(done, 0));
+    await observeCommit();
+  };
 
   const guard: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
@@ -79,7 +139,8 @@ export async function runSessionReplayPanelCheck() {
       }
       if (!tearingDown && url.pathname === '/api/pi/sessions/candidates/cancel' && method === 'POST') {
         cancelRequests += 1;
-        return new Response(null, { status: 500 });
+        if (cancelRequests === 1) return new Response(null, { status: 500 });
+        return await new Promise<Response>((resolve) => { deferredCancel.resolve = resolve; });
       }
       if (tearingDown && url.pathname === '/api/pi/sessions/revoke' && method === 'POST') {
         revokeRequests += 1;
@@ -94,78 +155,110 @@ export async function runSessionReplayPanelCheck() {
     window.fetch = guard;
     document.body.append(host);
     state().setPairing({ ...identity, capability: 'fixture-only', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
-    root.render(<PiSessionPanel onClose={() => undefined} />);
+    root.render(<FixtureRoot />);
     await waitFor('initial_stream_missing', () => streams.length === 1);
-    send(0, 'snapshot', idle);
-    await waitFor('initial_snapshot_missing', () => state().connection === 'connected' && state().snapshot?.sequence === 8);
+    send(0, 'snapshot', mode === 'warnings' ? advanced : idle);
+    await waitFor('initial_snapshot_missing', () => state().connection === 'connected' && state().snapshot?.sequence === (mode === 'warnings' ? 10 : 8));
     const cachedIdle = state().snapshot;
 
-    await reconnect(0);
-    const beforeReplay = state();
-    const earlyCandidate = { ...candidate, snapshotSequence: idle.sequence, replay: true, text: '' };
-    for (const snapshot of [
-      { ...idle, pairEpoch: 'retired-epoch', sequence: 10 },
-      { ...idle, sequence: 7 },
-      { ...idle, entries: [{ ...idle.entries[0], text: 'synthetic conflict' }] },
-    ]) {
-      await sendAndDrain(1, 'snapshot', snapshot);
-      await sendAndDrain(1, 'candidate', earlyCandidate);
-      if (state() !== beforeReplay || state().connection !== 'disconnected' || state().candidateSet !== null) {
-        throw new Error('invalid_replay_unlocked_stream');
+    if (mode === 'replay') {
+      setPhase('replay');
+      await reconnect(0);
+      const beforeReplay = state();
+      const earlyCandidate = { ...candidate, snapshotSequence: idle.sequence, replay: true, text: '' };
+      for (const snapshot of [
+        { ...idle, pairEpoch: 'retired-epoch', sequence: 10 },
+        { ...idle, sequence: 7 },
+        { ...idle, entries: [{ ...idle.entries[0], text: 'synthetic conflict' }] },
+      ]) {
+        await sendAndDrain(1, 'snapshot', snapshot);
+        await sendAndDrain(1, 'candidate', earlyCandidate);
+        if (state() !== beforeReplay || state().connection !== 'disconnected' || state().candidateSet !== null) {
+          throw new Error('invalid_replay_unlocked_stream');
+        }
       }
+      passed.push('stale_conflicting_and_early_replay_rejected');
+
+      send(1, 'snapshot', idle);
+      await waitFor('equivalent_idle_replay_warning', () => state().connection === 'connected' && state().error === null);
+      if (state().snapshot !== cachedIdle) throw new Error('equivalent_idle_replay_replaced_snapshot');
+      passed.push('equivalent_idle_clears_transport_warning');
+
+      await reconnect(1);
+      send(2, 'snapshot', limited);
+      await waitFor('newer_limited_replay_notice', () =>
+        state().connection === 'connected' && state().snapshot?.sequence === 9 && state().error === notice);
+      passed.push('newer_limited_keeps_scope_notice');
+
+      await reconnect(2);
+      send(3, 'snapshot', limited);
+      await waitFor('equivalent_limited_replay_notice', () => state().connection === 'connected' && state().error === notice);
+      passed.push('equivalent_limited_restores_scope_notice');
+
+      send(3, 'snapshot', advanced);
+      await waitFor('newer_idle_replay_warning', () => state().snapshot?.sequence === 10 && state().error === null);
+      passed.push('newer_idle_clears_warning');
     }
-    passed.push('stale_conflicting_and_early_replay_rejected');
 
-    send(1, 'snapshot', idle);
-    await waitFor('equivalent_idle_replay_warning', () => state().connection === 'connected' && state().error === null);
-    if (state().snapshot !== cachedIdle) throw new Error('equivalent_idle_replay_replaced_snapshot');
-    passed.push('equivalent_idle_clears_transport_warning');
-
-    await reconnect(1);
-    send(2, 'snapshot', limited);
-    await waitFor('newer_limited_replay_notice', () =>
-      state().connection === 'connected' && state().snapshot?.sequence === 9 && state().error === notice);
-    passed.push('newer_limited_keeps_scope_notice');
-
-    await reconnect(2);
-    send(3, 'snapshot', limited);
-    await waitFor('equivalent_limited_replay_notice', () => state().connection === 'connected' && state().error === notice);
-    passed.push('equivalent_limited_restores_scope_notice');
-
-    send(3, 'snapshot', advanced);
-    await waitFor('newer_idle_replay_warning', () => state().snapshot?.sequence === 10 && state().error === null);
-    passed.push('newer_idle_clears_warning');
-
-    send(3, 'candidate', candidate);
+    setPhase('immediate_failure');
+    const warningStream = mode === 'warnings' ? 0 : 3;
+    send(warningStream, 'candidate', candidate);
     const cancelButton = () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Cancel branch 1');
     await waitFor('candidate_cancel_button_missing', () => cancelButton()?.disabled === false);
     cancelButton()?.click();
     await waitFor('candidate_cancel_warning_missing', () => host.textContent?.includes(cancelWarning) === true);
     const beforeRejectedEvent = state();
-    send(3, 'candidate', candidate);
-    send(3, 'snapshot', advanced);
+    await sendAndDrain(warningStream, 'candidate', candidate);
+    await sendAndDrain(warningStream, 'snapshot', advanced);
     await waitFor('rejection_checkpoint_missing', () => state() !== beforeRejectedEvent);
-    let painted = false;
-    frameRequest = requestAnimationFrame(() => {
-      frameRequest = requestAnimationFrame(() => { painted = true; });
-    });
-    await waitFor('rejection_render_missing', () => painted);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await observeCommit();
     if (state().candidateSet !== beforeRejectedEvent.candidateSet || !host.textContent?.includes(cancelWarning)) {
       throw new Error('rejected_candidate_cleared_warning');
     }
     passed.push('rejected_candidate_keeps_warning');
 
-    send(3, 'candidate', { ...candidate, branchSequence: 1, state: 'streaming', delta: 'synthetic delta' });
+    send(warningStream, 'candidate', { ...candidate, branchSequence: 1, state: 'streaming', delta: 'synthetic delta' });
     await waitFor('accepted_candidate_warning_retained', () =>
       state().candidateSet?.branches[0]?.sequence === 1 && !host.textContent?.includes(cancelWarning));
     passed.push('accepted_candidate_clears_warning');
+
+    setPhase('deferred_actionable');
+    cancelButton()?.click();
+    await waitFor('deferred_branch_request_missing', () => cancelRequests === 2 && !!deferredCancel.resolve);
+    await settleDeferredFailure();
+    await waitFor('deferred_actionable_warning_missing', () => host.textContent?.includes(cancelWarning) === true);
+    passed.push('actionable_branch_reports_late_failure');
+    setPhase('deferred_ack');
+    cancelButton()?.click();
+    await waitFor('deferred_ack_branch_request_missing', () => cancelRequests === 3 && !!deferredCancel.resolve);
+    await sendAndDrain(warningStream, 'candidate', { ...candidate, branchSequence: 2, state: 'streaming', cancelRequested: true });
+    await waitFor('branch_cancel_ack_missing', () => state().candidateSet?.branches[0]?.cancelRequested === true);
+    await settleDeferredFailure();
+    if (host.textContent?.includes(cancelWarning)) throw new Error('acknowledged_branch_shows_late_warning');
+    passed.push('acknowledged_branch_ignores_late_failure');
+
+    setPhase('deferred_replacement');
+    const nextCandidate = { ...candidate, setId: 'fixture-set-2', setGeneration: 2, branchId: 'fixture-branch-2' };
+    await sendAndDrain(warningStream, 'candidate', nextCandidate);
+    const stopButton = () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Stop all candidates');
+    await waitFor('stop_button_missing', () => state().candidateSet?.setId === nextCandidate.setId && !!stopButton());
+    stopButton()?.click();
+    await waitFor('deferred_stop_request_missing', () => cancelRequests === 4 && !!deferredCancel.resolve);
+    const replacement = { ...candidate, setId: 'fixture-set-3', setGeneration: 3, branchId: 'fixture-branch-3' };
+    await sendAndDrain(warningStream, 'candidate', replacement);
+    await waitFor('replacement_candidate_missing', () => state().candidateSet?.setId === replacement.setId);
+    await settleDeferredFailure();
+    if (host.textContent?.includes('Baobab could not send Stop all.')) throw new Error('replacement_shows_late_stop_warning');
+    passed.push('replacement_ignores_late_stop_failure');
   } finally {
     tearingDown = true;
+    deferredCancel.resolve?.(new Response(null, { status: 500 }));
+    delete deferredCancel.resolve;
     try {
       root.unmount();
     } finally {
       try {
-        cancelAnimationFrame(frameRequest);
         for (const stream of streams) {
           try { stream.controller.close(); } catch { /* The stream may already be closed. */ }
         }
@@ -177,7 +270,7 @@ export async function runSessionReplayPanelCheck() {
     }
   }
 
-  if (streams.length !== 4 || heartbeatRequests !== 1 || cancelRequests !== 1 || revokeRequests !== 1 || unexpectedRequests !== 0) {
+  if (streams.length !== (mode === 'warnings' ? 1 : 4) || heartbeatRequests !== 1 || cancelRequests !== 4 || revokeRequests !== 1 || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
   }
   if (window.fetch !== originalFetch || host.isConnected || state().capability || state().snapshot ||

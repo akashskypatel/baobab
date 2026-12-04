@@ -423,7 +423,17 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
       await cancelPiCandidate(current.capability, current.pairingId, current.candidateSet.setId,
         current.candidateSet.generation, current.pairEpoch, branchId);
     } catch {
-      if (mounted.current) setCandidateError('Baobab could not send the branch cancel request. The branch remains bounded by its time limit.');
+      const latest = usePiSessionStore.getState();
+      const set = latest.candidateSet;
+      const branch = set?.branches.find((item) => item.branchId === branchId);
+      if (mounted.current &&
+          latest.capability === current.capability && latest.pairingId === current.pairingId &&
+          latest.bridgeId === current.bridgeId && latest.sessionId === current.sessionId && latest.pairEpoch === current.pairEpoch &&
+          set?.setId === current.candidateSet.setId && set.generation === current.candidateSet.generation &&
+          set.snapshotSequence === current.candidateSet.snapshotSequence && set.baseEntryId === current.candidateSet.baseEntryId &&
+          !set.stopRequested && !branch?.cancelRequested && branch && ['queued', 'pending', 'streaming'].includes(branch.state)) {
+        setCandidateError('Baobab could not send the branch cancel request. The branch remains bounded by its time limit.');
+      }
     }
   };
 
@@ -443,7 +453,16 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
       await cancelPiCandidate(current.capability, current.pairingId, current.candidateSet.setId,
         current.candidateSet.generation, current.pairEpoch, undefined, true);
     } catch {
-      if (mounted.current) setCandidateError('Baobab could not send Stop all. The set remains bounded by its total time limit.');
+      const latest = usePiSessionStore.getState();
+      const set = latest.candidateSet;
+      if (mounted.current &&
+          latest.capability === current.capability && latest.pairingId === current.pairingId &&
+          latest.bridgeId === current.bridgeId && latest.sessionId === current.sessionId && latest.pairEpoch === current.pairEpoch &&
+          set?.setId === current.candidateSet.setId && set.generation === current.candidateSet.generation &&
+          set.snapshotSequence === current.candidateSet.snapshotSequence && set.baseEntryId === current.candidateSet.baseEntryId &&
+          !set.stopRequested && ['active', 'stopping'].includes(set.setState)) {
+        setCandidateError('Baobab could not send Stop all. The set remains bounded by its total time limit.');
+      }
     }
   };
 
