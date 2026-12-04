@@ -114,7 +114,8 @@ export function evaluateAcceptanceGateAcrossBaselines(input: {
   for (const baseline of input.baselines) {
     const result = evaluateAcceptanceGate({ required: input.required, candidate: input.candidate, baseline: baseline.metrics });
     if (result.status === 'blocked') {
-      for (const reason of result.reasons) reasons.push(`${baseline.label}:${reason}`);
+      const label = baseline.label.replace(/%/g, '%25').replace(/:/g, '%3A');
+      for (const reason of result.reasons) reasons.push(`${label}:${reason}`);
     } else {
       comparisons.push({ label: baseline.label, differences: result.differences });
     }

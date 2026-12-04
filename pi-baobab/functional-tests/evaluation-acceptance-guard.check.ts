@@ -200,6 +200,27 @@ assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
     { label: 'approved-adapter', metrics: approvedAdapterBaseline },
   ],
 }), { status: 'blocked', reasons: ['base-model:criteria:empty', 'approved-adapter:criteria:empty'] });
+// These two failures previously both appeared as a:b:c:missing. Only the
+// label segment is escaped; the delegated reason remains opaque.
+const collisionRequired: RequiredMetric[] = [
+  { id: 'c', unit: 'count', role: 'primary', threshold: 0 },
+  { id: 'b:c', unit: 'count', role: 'primary', threshold: 0 },
+];
+const collisionMetrics: EvaluationMetric[] = collisionRequired.map(({ id }) =>
+  ({ id, status: 'measured', value: 1, unit: 'count', comparisonKey: 'same' }));
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required: collisionRequired, candidate: collisionMetrics,
+  baselines: [
+    { label: 'a:b', metrics: [collisionMetrics[1]] },
+    { label: 'a', metrics: [collisionMetrics[0]] },
+    { label: 'a%3Ab', metrics: [collisionMetrics[1]] },
+  ],
+}), { status: 'blocked', reasons: ['a%3Ab:c:missing', 'a:b:c:missing', 'a%253Ab:c:missing'] });
+// Review-required labels retain their original opaque value.
+const punctuationPass = evaluateAcceptanceGateAcrossBaselines({ required, candidate, baselines: [
+  { label: 'a:%', metrics: baseline },
+] });
+assert.equal(punctuationPass.status === 'review-required' && punctuationPass.comparisons[0].label, 'a:%');
 // Empty or duplicate/blank baseline labels fail closed before any comparison.
 assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({ required, candidate, baselines: [] }), { status: 'blocked', reasons: ['baselines:empty'] });
 assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({ required, candidate, baselines: [
