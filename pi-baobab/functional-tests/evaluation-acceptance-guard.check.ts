@@ -14,7 +14,11 @@ const candidate: EvaluationMetric[] = [
   { id: 'general-correctness', status: 'measured', value: 89, unit: 'percent', comparisonKey: 'profile/tasks/rules/limits-v1' },
 ];
 assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate }), {
-  status: 'review-required', differences: [{ id: 'correctness', value: 2 }, { id: 'general-correctness', value: -1 }],
+  status: 'review-required',
+  differences: [
+    { id: 'correctness', value: 2, unit: 'percentage_point' },
+    { id: 'general-correctness', value: -1, unit: 'percentage_point' },
+  ],
 });
 assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate: [candidate[1]] }), { status: 'blocked', reasons: ['correctness:missing'] });
 assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate: [{ ...candidate[0], status: 'failed' }, candidate[1]] }), { status: 'blocked', reasons: ['correctness:failed'] });
@@ -36,3 +40,67 @@ const hugeBase: EvaluationMetric[] = [{ id: 'loss-proxy', status: 'measured', va
 const hugeCandidate: EvaluationMetric[] = [{ id: 'loss-proxy', status: 'measured', value: Number.MAX_VALUE, unit: 'raw', comparisonKey: 'same' }];
 assert.deepEqual(evaluateAcceptanceGate({ required: hugeRequired, baseline: hugeBase, candidate: hugeCandidate }), { status: 'blocked', reasons: ['loss-proxy:incomparable'] });
 assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate: [{ ...candidate[0], value: 101 }, candidate[1]] }), { status: 'blocked', reasons: ['correctness:incomparable'] });
+
+// Direction-aware thresholds: 'lower-is-better' is explicit criterion policy and is
+// never inferred from the metric id. Reported deltas stay raw candidate-minus-baseline
+// with units; only the threshold comparison is oriented.
+const directedRequired: RequiredMetric[] = [
+  { id: 'correctness', unit: 'percent', role: 'primary', threshold: 1 },
+  { id: 'output-tokens', unit: 'tokens', role: 'primary', threshold: 50, direction: 'lower-is-better' },
+];
+const directedBaseline: EvaluationMetric[] = [
+  { id: 'correctness', status: 'measured', value: 80, unit: 'percent', comparisonKey: 'profile/tasks/rules/limits-v1' },
+  { id: 'output-tokens', status: 'measured', value: 500, unit: 'tokens', comparisonKey: 'profile/tasks/rules/limits-v1' },
+];
+const directedCandidate: EvaluationMetric[] = [
+  { id: 'correctness', status: 'measured', value: 81, unit: 'percent', comparisonKey: 'profile/tasks/rules/limits-v1' },
+  { id: 'output-tokens', status: 'measured', value: 450, unit: 'tokens', comparisonKey: 'profile/tasks/rules/limits-v1' },
+];
+// correctness +1 and tokens oriented +50 both meet threshold exactly; the tokens
+// raw delta stays -50 (candidate minus baseline) while the gate sees +50 improvement.
+assert.deepEqual(evaluateAcceptanceGate({ required: directedRequired, baseline: directedBaseline, candidate: directedCandidate }), {
+  status: 'review-required',
+  differences: [
+    { id: 'correctness', value: 1, unit: 'percentage_point' },
+    { id: 'output-tokens', value: -50, unit: 'tokens' },
+  ],
+});
+// Fewer oriented improvement than the threshold blocks even though the raw delta is negative.
+assert.deepEqual(evaluateAcceptanceGate({ required: directedRequired, baseline: directedBaseline, candidate: [
+  directedCandidate[0], { ...directedCandidate[1], value: 460 },
+] }), { status: 'blocked', reasons: ['output-tokens:below-threshold'] });
+// A numeric decrease without declared direction is still higher-is-better: no inference from the id.
+const unlabeledRequired: RequiredMetric[] = [{ id: 'unlabeled-score', unit: 'raw', role: 'primary', threshold: 0 }];
+const unlabeledBaseline: EvaluationMetric[] = [{ id: 'unlabeled-score', status: 'measured', value: 0.7, unit: 'raw', comparisonKey: 'same' }];
+const unlabeledCandidate: EvaluationMetric[] = [{ id: 'unlabeled-score', status: 'measured', value: 0.5, unit: 'raw', comparisonKey: 'same' }];
+assert.deepEqual(evaluateAcceptanceGate({ required: unlabeledRequired, baseline: unlabeledBaseline, candidate: unlabeledCandidate }), { status: 'blocked', reasons: ['unlabeled-score:below-threshold'] });
+// Permitted regression inside the bound passes for both directions; beyond it blocks.
+const guardRequired: RequiredMetric[] = [
+  { id: 'correctness', unit: 'percent', role: 'primary', threshold: 1 },
+  { id: 'latency-ms', unit: 'ms', role: 'regression-guard', threshold: 10, direction: 'lower-is-better' },
+];
+const guardBaseline: EvaluationMetric[] = [
+  { id: 'correctness', status: 'measured', value: 80, unit: 'percent', comparisonKey: 'profile/tasks/rules/limits-v1' },
+  { id: 'latency-ms', status: 'measured', value: 100, unit: 'ms', comparisonKey: 'profile/tasks/rules/limits-v1' },
+];
+const guardMetrics = (latency: number): EvaluationMetric[] => [
+  { id: 'correctness', status: 'measured', value: 81, unit: 'percent', comparisonKey: 'profile/tasks/rules/limits-v1' },
+  { id: 'latency-ms', status: 'measured', value: latency, unit: 'ms', comparisonKey: 'profile/tasks/rules/limits-v1' },
+];
+// Oriented -10 sits exactly at the allowed regression bound -> permitted.
+assert.equal(evaluateAcceptanceGate({ required: guardRequired, baseline: guardBaseline, candidate: guardMetrics(110) }).status, 'review-required');
+// Oriented -15 exceeds it -> blocked; the raw delta stays +15 candidate-minus-baseline.
+assert.deepEqual(evaluateAcceptanceGate({ required: guardRequired, baseline: guardBaseline, candidate: guardMetrics(115) }), { status: 'blocked', reasons: ['latency-ms:regression'] });
+// A passing efficiency metric never substitutes for correctness: when the
+// co-required correctness measure fails, the gate blocks on correctness alone.
+assert.deepEqual(evaluateAcceptanceGate({ required: directedRequired, baseline: directedBaseline, candidate: [
+  { ...directedCandidate[0], status: 'failed' }, directedCandidate[1],
+] }), { status: 'blocked', reasons: ['correctness:failed'] });
+// Invalid direction and unit mismatches fail closed regardless of direction.
+const invalidDirection = evaluateAcceptanceGate({ required: [
+  { id: 'output-tokens', unit: 'tokens', role: 'primary', threshold: 50, direction: 'sideways' as unknown as 'lower-is-better' },
+], baseline: directedBaseline, candidate: directedCandidate });
+assert.deepEqual(invalidDirection, { status: 'blocked', reasons: ['output-tokens:invalid-direction'] });
+assert.deepEqual(evaluateAcceptanceGate({ required: directedRequired, baseline: directedBaseline, candidate: [
+  directedCandidate[0], { ...directedCandidate[1], unit: 'bytes' },
+] }), { status: 'blocked', reasons: ['output-tokens:incomparable'] });
