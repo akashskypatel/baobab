@@ -13,7 +13,7 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
 
   const deadline = performance.now() + 20_000;
   const originalFetch = window.fetch;
-  const streams: { controller: ReadableStreamDefaultController<Uint8Array>; pulls: number }[] = [];
+  const streams: { controller: ReadableStreamDefaultController<Uint8Array>; pulls: number; signal: AbortSignal | null }[] = [];
   let tearingDown = false;
   let unexpectedRequests = 0;
   let heartbeatRequests = 0;
@@ -104,9 +104,23 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     await waitFor('sse_frame_not_processed', () => stream.pulls > pulls);
   };
   const reconnect = async (previous: number) => {
+    const attempt = previous + 1;
+    const localLimit = performance.now() + [4_000, 6_000, 8_000][previous];
+    const waitForReconnect = async (stage: 'disconnect' | 'stream', predicate: () => boolean) => {
+      while (performance.now() < deadline && performance.now() < localLimit) {
+        if (predicate()) return;
+        await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      }
+      const total = deadline <= localLimit;
+      const count = Math.min(streams.length, 4);
+      const abortState = (signal: AbortSignal | null | undefined) => signal ? (signal.aborted ? 'yes' : 'no') : 'unknown';
+      const previousAborted = abortState(streams[previous]?.signal);
+      const latestAborted = abortState(streams[streams.length - 1]?.signal);
+      throw new Error(`reconnect_${attempt}_${stage}_${total ? 'total' : 'local'}_${count}_${previousAborted}_${latestAborted}`);
+    };
     streams[previous].controller.close();
-    await waitFor('disconnect_warning_missing', () => state().connection === 'disconnected' && !!state().error);
-    await waitFor('reconnect_stream_missing', () => streams.length === previous + 2);
+    await waitForReconnect('disconnect', () => state().connection === 'disconnected' && !!state().error);
+    await waitForReconnect('stream', () => streams.length === previous + 2);
   };
   const settleDeferredFailure = async () => {
     const resolve = deferredCancel.resolve;
@@ -128,7 +142,7 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       if (!tearingDown && url.pathname === '/api/pi/sessions/stream' && method === 'GET' && streams.length < 4) {
         const streamIndex = streams.length;
         const body = new ReadableStream<Uint8Array>({
-          start(controller) { streams.push({ controller, pulls: 0 }); },
+          start(controller) { streams.push({ controller, pulls: 0, signal: init?.signal ?? null }); },
           pull() { streams[streamIndex].pulls += 1; },
         }, { highWaterMark: 0 });
         return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
