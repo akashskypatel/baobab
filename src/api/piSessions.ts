@@ -516,9 +516,6 @@ export async function readPiSessionStream(
       const result = await reader.read();
       if (result.done) break;
       buffer += decoder.decode(result.value, { stream: true });
-      if (new TextEncoder().encode(buffer).byteLength > MAX_SSE_EVENT_BYTES) {
-        throw new PiSessionApiError('Pi session event exceeded its size limit.');
-      }
       let lineEnd = buffer.indexOf('\n');
       while (lineEnd >= 0) {
         const line = buffer.slice(0, lineEnd).replace(/\r$/, '');
@@ -533,6 +530,9 @@ export async function readPiSessionStream(
           else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
         }
         lineEnd = buffer.indexOf('\n');
+      }
+      if (new TextEncoder().encode(buffer).byteLength > MAX_SSE_EVENT_BYTES) {
+        throw new PiSessionApiError('Pi session event exceeded its size limit.');
       }
     }
   } catch (error) {
