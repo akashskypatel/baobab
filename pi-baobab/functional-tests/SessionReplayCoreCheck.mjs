@@ -78,6 +78,9 @@ const receive = (stream, replay) => stream.deliver({ type: 'snapshot', snapshot:
 
 let stopA;
 let stopB;
+const originalNow = Date.now;
+let now = 1_000;
+Date.now = () => now;
 try {
   state().setPairing(claim);
   assert.equal(sessionRevisionFromState(state()), null, 'revision absent before accepted replay snapshot');
@@ -85,6 +88,7 @@ try {
   const first = streams[0];
   assert.equal(state().connection, 'connecting');
   receive(first, snapshot);
+  assert.equal(state().lastReceivedAt, 1_000, 'initial accepted snapshot records sync time');
   assert.deepEqual(sessionRevisionFromState(state()), {
     sessionId: 'S', pairEpoch: 'E1', visibleEntryId: 'V8', sequence: 8, connectionState: 'connected',
   }, 'revision reflects accepted current replay');
@@ -100,17 +104,20 @@ try {
   assert.ok(state().error);
   const retry = streams[1];
   const beforeReplay = state();
+  now = 2_000;
   first.deliver({ type: 'revoked', pairingId: pair.pairingId });
   for (const invalid of [{ ...snapshot, pairEpoch: 'old', sequence: 10 }, { ...snapshot, sequence: 7 },
     { ...snapshot, entries: [{ ...snapshot.entries[0], text: 'conflicting' }] }]) {
     receive(retry, invalid);
     retry.deliver({ ...candidate, replay: true, text: '' });
     assert.equal(state(), beforeReplay);
+    assert.equal(state().lastReceivedAt, 1_000, 'rejected replay does not refresh sync time');
   }
   passed.push('retired_stream_stale_conflict_and_early_candidate');
 
   receive(retry, structuredClone(snapshot));
   assert.equal(state().snapshot, snapshot);
+  assert.equal(state().lastReceivedAt, 2_000, 'equivalent replay refreshes sync time');
   assert.equal(state().connection, 'connected');
   assert.equal(sessionRevisionFromState(state())?.connectionState, 'connected', 'equivalent replay restores connected revision');
   assert.equal(state().error, null);
@@ -149,6 +156,7 @@ try {
   interrupted.deliver(candidate);
   interrupted.deliver({ type: 'revoked', pairingId: pair.pairingId });
   assert.equal(state(), pendingReplacement);
+  assert.equal(state().lastReceivedAt, null, 'retired stream cannot refresh replacement sync time');
   stopA();
   stopB = start();
   assert.equal(streams.length, 4);
@@ -165,12 +173,14 @@ try {
   assert.equal(state().connection, 'expired');
   assert.equal(state().snapshot, null);
   assert.equal(state().capability, null);
+  assert.equal(state().lastReceivedAt, null, 'expired transport clears sync time');
   assert.equal(sessionRevisionFromState(state()), null, 'expired pairing has no revision');
   passed.push('expired_transport_clears_pairing');
 } finally {
   stopB?.();
   stopA?.();
   state().clearPairing();
+  Date.now = originalNow;
 }
 
 const retryDelays = [];

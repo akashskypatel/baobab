@@ -208,7 +208,8 @@ export const usePiSessionStore = create<PiSessionState>((set) => ({
   }),
   setConnection: (connection, error, pairingId) => set((state) => {
     if (pairingId && state.pairingId !== pairingId) return state;
-    return { connection, error: error === undefined ? state.error : error };
+    return { connection, error: error === undefined ? state.error : error,
+      ...(connection === 'connected' ? { lastReceivedAt: Date.now() } : {}) };
   }),
   clearPairing: (connection = 'unpaired', pairingId) => set((state) => {
     if (pairingId && state.pairingId !== pairingId) return state;
