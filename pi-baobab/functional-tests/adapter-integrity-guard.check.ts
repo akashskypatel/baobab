@@ -7,6 +7,9 @@ const valid = {
   expectedBaseDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   declaredBaseDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
 };
+const padded = new TextEncoder().encode('xabcx');
+assert.equal(checkAdapterIntegrity({ ...valid, artifactBytes: padded.subarray(1, 4) }), 'matches');
+assert.equal(checkAdapterIntegrity({ ...valid, artifactBytes: padded }), 'artifact-mismatch');
 assert.equal(checkAdapterIntegrity(valid), 'matches');
 assert.equal(checkAdapterIntegrity({ ...valid, artifactBytes: new TextEncoder().encode('abd') }), 'artifact-mismatch');
 assert.equal(checkAdapterIntegrity({ ...valid, declaredBaseDigest: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }), 'base-mismatch');
