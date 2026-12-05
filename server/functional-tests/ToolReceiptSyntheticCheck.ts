@@ -136,6 +136,19 @@ try {
     assert.equal(found?.receipt.externalEffect, "unknown");
     assert.equal(found?.consumption, consumption);
   }
+  const receiptBeforeReconcileFailure = recovered.find("marker-restart");
+  assert.ok(receiptBeforeReconcileFailure);
+  let failedReconcileCalls = 0;
+  const failingReconciler = { async reconcile(_id: string): Promise<"unknown"> {
+    failedReconcileCalls++;
+    throw new Error("synthetic reconcile failure");
+  } };
+  const uncertain = await inspectToolRecovery("marker-restart", recovered, failingReconciler);
+  assert.deepEqual(uncertain, { receipt: receiptBeforeReconcileFailure, consumption: "unknown" });
+  assert.deepEqual(recovered.find("marker-restart"), receiptBeforeReconcileFailure, "reconcile failure does not mutate receipt");
+  assert.equal(failedReconcileCalls, 1);
+  assert.equal(await inspectToolRecovery("missing-invocation", recovered, failingReconciler), null);
+  assert.equal(failedReconcileCalls, 1, "missing receipt does not call authority");
   assert.equal(dispatches, beforeFailures + 2);
   assert.equal(await dispatchApprovedTool(request("marker-restart"), recovered, authority, spy), "claim-rejected");
   assert.equal(dispatches, beforeFailures + 2);
