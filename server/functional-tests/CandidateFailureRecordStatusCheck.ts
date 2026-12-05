@@ -62,7 +62,7 @@ async function run(): Promise<void> {
     });
     assert.equal(snapshot.statusCode, 204);
 
-    function event(setId: string, generation: number, branchId: string, state: "pending" | "streaming" | "error", branchSequence: number, branchIds: string[], delta?: string) {
+    function event(setId: string, generation: number, branchId: string, state: "pending" | "streaming" | "error", branchSequence: number, branchIds: string[], delta?: string, errorCode = "provider_error") {
       return {
         protocolVersion: 1, pairingId, bridgeId, sessionId, pairEpoch,
         setId, setGeneration: generation, baseEntryId: "base-entry", snapshotSequence: 1,
@@ -70,7 +70,7 @@ async function run(): Promise<void> {
         modelId: "test-model", requestedTokensPerBranch: 1,
         requestedTokensTotal: branchIds.length, branchIds,
         ...(delta === undefined ? {} : { delta }),
-        ...(state === "error" ? { errorCode: "provider_error" } : {}),
+        ...(state === "error" ? { errorCode } : {}),
       };
     }
 
@@ -138,7 +138,7 @@ async function run(): Promise<void> {
     })).statusCode, 204);
     assert.equal((await app.inject({
       method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
-      payload: event(nextSetId, 2, nextBranchId, "error", 2, [nextBranchId]),
+      payload: event(nextSetId, 2, nextBranchId, "error", 2, [nextBranchId], undefined, "branch_timeout"),
     })).statusCode, 204);
     const nextStatusResponse = await app.inject({
       method: "POST", url: "/api/pi/sessions/candidates/status", headers: bridge,
@@ -146,7 +146,11 @@ async function run(): Promise<void> {
     });
     assert.equal(nextStatusResponse.statusCode, 200);
     const nextStatus = nextStatusResponse.json();
-    assert.equal(typeof nextStatus.branches[0].failureRecord?.operationId, "string");
+    assert.deepEqual(nextStatus.branches[0].failureRecord, {
+      operationId: createHash("sha256").update(`baobab.failure-record.v1:${pairEpoch}:2:${nextBranchId}`).digest("hex"),
+      attempt: 1, class: "branch_timeout", retryable: false, partialRef: null,
+      terminalReason: "no_automatic_retry",
+    });
     assert.notEqual(nextStatus.branches[0].failureRecord.operationId, failedBranch.failureRecord.operationId, "new generation has a new operation identity");
   } finally {
     await app.close();
