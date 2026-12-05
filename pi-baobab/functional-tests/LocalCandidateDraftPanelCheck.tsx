@@ -1,0 +1,104 @@
+import { createRoot } from 'react-dom/client';
+import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
+import { usePiSessionStore } from '../../src/store/usePiSessionStore';
+import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
+
+export async function runLocalCandidateDraftPanelCheck() {
+  const state = usePiSessionStore.getState;
+  if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') throw new Error('store_not_empty');
+  const originalFetch = window.fetch;
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const deadline = performance.now() + 20_000;
+  const identity = { pairingId: 'fixture-pair', bridgeId: 'fixture-bridge', sessionId: 'fixture-session', pairEpoch: 'fixture-epoch' };
+  const snapshot: PiSessionSnapshot = { ...identity, protocolVersion: 1, sequence: 8, state: 'idle', entryCount: 1,
+    entries: [{ id: 'V8', parentId: null, role: 'user', text: 'synthetic input' }] };
+  const candidate: PiCandidateSetEvent = { ...identity, type: 'candidate', setId: 'fixture-set', setGeneration: 1,
+    baseEntryId: 'V8', snapshotSequence: 8, branchId: 'fixture-branch', branchIndex: 0, branchCount: 1,
+    branchSequence: 0, setState: 'active', state: 'pending', setStopRequested: false, outputExpired: false,
+    cancelRequested: false, modelId: 'fixture-model', requestedTokensPerBranch: 1, requestedTokensTotal: 1 };
+  const original = 'synthetic original';
+  const draft = 'synthetic edited draft';
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let tearingDown = false;
+  let streamRequests = 0;
+  let heartbeatRequests = 0;
+  let revokeRequests = 0;
+  let unexpectedRequests = 0;
+  const waitFor = async (label: string, predicate: () => boolean) => {
+    while (performance.now() < deadline) {
+      if (predicate()) return;
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(label);
+  };
+  const button = (label: string) => Array.from(host.querySelectorAll('button')).find((item) =>
+    (item.getAttribute('aria-label') ?? item.textContent?.trim()) === label);
+  const send = (event: string, value: PiSessionSnapshot | PiCandidateSetEvent) => {
+    if (!stream) throw new Error('stream_missing');
+    stream.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`));
+  };
+  window.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+    if (url.origin === 'http://localhost:3001' && !url.search && !url.hash && !url.username && !url.password) {
+      if (!tearingDown && url.pathname === '/api/pi/sessions/stream' && method === 'GET' && streamRequests === 0) {
+        streamRequests++;
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
+          { headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (!tearingDown && url.pathname === '/api/pi/sessions/client-heartbeat' && method === 'POST') {
+        heartbeatRequests++;
+        return new Response(null, { status: 204 });
+      }
+      if (tearingDown && url.pathname === '/api/pi/sessions/revoke' && method === 'POST') {
+        revokeRequests++;
+        return new Response(null, { status: 204 });
+      }
+    }
+    unexpectedRequests++;
+    throw new Error('unexpected_request');
+  };
+  try {
+    document.body.append(host);
+    state().setPairing({ ...identity, capability: 'fixture-only', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
+    root.render(<PiSessionPanel onClose={() => undefined} />);
+    await waitFor('stream_missing', () => !!stream && heartbeatRequests === 1);
+    send('snapshot', snapshot);
+    await waitFor('snapshot_missing', () => state().connection === 'connected' && state().snapshot?.sequence === 8);
+    send('candidate', candidate);
+    send('candidate', { ...candidate, branchSequence: 1, state: 'streaming', delta: original });
+    send('candidate', { ...candidate, branchSequence: 2, state: 'completed', setState: 'completed' });
+    await waitFor('branch_missing', () => state().candidateSet?.branches[0]?.state === 'completed' && !!button('Reject Branch 1'));
+    button('Reject Branch 1')?.click();
+    await waitFor('rejection_missing', () => state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) === true && !!button('Edit a copy of Branch 1'));
+    button('Edit a copy of Branch 1')?.click();
+    await waitFor('draft_editor_missing', () => !!host.querySelector('textarea'));
+    const textarea = host.querySelector('textarea');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (!textarea || !setter) throw new Error('draft_editor_missing');
+    setter.call(textarea, draft);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await waitFor('draft_edit_missing', () => textarea.value === draft && button('Keep in panel')?.disabled === false);
+    button('Keep in panel')?.click();
+    await waitFor('draft_keep_missing', () => host.querySelector('[aria-label="Kept local draft for Branch 1"]')?.textContent === draft);
+    button('Edit draft')?.click();
+    await waitFor('draft_reopen_missing', () => host.querySelector('textarea')?.value === draft);
+    if (state().candidateSet?.branches[0]?.text !== original || !state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) ||
+        !host.textContent?.includes(original) || !host.textContent?.includes('Rejected')) throw new Error('original_or_rejection_changed');
+    send('snapshot', { ...snapshot, sequence: 9 });
+    await waitFor('draft_invalidation_missing', () => state().snapshot?.sequence === 9 && state().candidateSet === null &&
+      !host.querySelector('textarea') && !host.querySelector('[aria-label="Local draft for Branch 1"]') &&
+      host.textContent?.includes('Draft cleared because') === true);
+  } finally {
+    tearingDown = true;
+    try { root.unmount(); } finally {
+      try { stream?.close(); } catch { /* It may already be closed. */ }
+      state().clearPairing();
+      host.remove();
+      window.fetch = originalFetch;
+    }
+  }
+  if (streamRequests !== 1 || heartbeatRequests !== 1 || revokeRequests !== 1 || unexpectedRequests !== 0) throw new Error('request_counts');
+  if (window.fetch !== originalFetch || host.isConnected || state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') throw new Error('teardown');
+}
