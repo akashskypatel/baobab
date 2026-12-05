@@ -41,6 +41,30 @@ try {
   const events = [];
   await exports.readPiSessionStream('fixture', new AbortController().signal, (event) => events.push(event));
   assert.deepEqual(events.map((event) => event.snapshot), [first, second, third]);
+  const base = {
+    type: 'candidate', pairingId: 'pair', bridgeId: 'bridge', sessionId: 'session', pairEpoch: 'epoch',
+    setId: 'set', setGeneration: 1, baseEntryId: 'entry', snapshotSequence: 3,
+    branchId: 'branch', branchIndex: 0, branchCount: 1, branchSequence: 0,
+    setState: 'active', state: 'pending', setStopRequested: false, outputExpired: false,
+    cancelRequested: false, modelId: 'model', requestedTokensPerBranch: 8, requestedTokensTotal: 8,
+  };
+  const pending = base;
+  const streaming = { ...base, branchSequence: 1, state: 'streaming', delta: 'synthetic é' };
+  const terminal = { ...base, branchSequence: 2, setState: 'error', state: 'error', errorCode: 'provider_error' };
+  const candidateFrame = (value) => `event: candidate\r\ndata: ${JSON.stringify(value)}\r\n\r\n`;
+  const candidateBytes = encoder.encode(candidateFrame(pending) + candidateFrame(streaming) + candidateFrame(terminal));
+  const splitCandidate = candidateBytes.indexOf(0xc3);
+  assert.ok(splitCandidate > encoder.encode(candidateFrame(pending)).length);
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(candidateBytes.slice(0, splitCandidate + 1));
+      controller.enqueue(candidateBytes.slice(splitCandidate + 1));
+      controller.close();
+    },
+  }));
+  const candidateEvents = [];
+  await exports.readPiSessionStream('fixture', new AbortController().signal, (event) => candidateEvents.push(event));
+  assert.deepEqual(candidateEvents, [pending, streaming, terminal]);
   process.stdout.write('PASS valid coalesced and split SSE frames\n');
 } finally {
   globalThis.fetch = originalFetch;
