@@ -207,6 +207,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [candidateError, setCandidateError] = useState<string | null>(null);
+  const [leaseWarning, setLeaseWarning] = useState<{ pairingId: string; capability: string } | null>(null);
   const [localCandidateDraft, setLocalCandidateDraftState] = useState<LocalCandidateDraft | null>(null);
   const [localCandidateDraftNotice, setLocalCandidateDraftNotice] = useState<LocalCandidateDraftNotice | null>(null);
   const [retryNumber, setRetryNumber] = useState(0);
@@ -346,17 +347,22 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     const controller = new AbortController();
     heartbeatController.current = controller;
     let heartbeatPending = false;
+    const isCurrent = () => {
+      const current = usePiSessionStore.getState();
+      return !controller.signal.aborted && mounted.current && current.pairingId === pairingId && current.capability === capability;
+    };
     const heartbeat = async () => {
       if (heartbeatPending || controller.signal.aborted) return;
       heartbeatPending = true;
       try {
         await sendPiSessionHeartbeat(capability, controller.signal);
+        if (isCurrent()) setLeaseWarning(null);
       } catch (caught) {
-        if (controller.signal.aborted) return;
+        if (!isCurrent()) return;
         if (caught instanceof PiSessionApiError && [401, 403, 410].includes(caught.statusCode ?? 0)) {
           clearPairing('expired', pairingId);
         } else {
-          setConnection('disconnected', 'The browser lease could not renew. The pairing will expire if it stays offline.', pairingId);
+          setLeaseWarning({ pairingId, capability });
         }
       } finally {
         heartbeatPending = false;
@@ -366,10 +372,11 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     const timer = setInterval(() => void heartbeat(), 30_000);
     return () => {
       clearInterval(timer);
+      setLeaseWarning(null);
       if (heartbeatController.current === controller) heartbeatController.current = null;
       controller.abort();
     };
-  }, [capability, pairingId, clearPairing, setConnection]);
+  }, [capability, pairingId, clearPairing]);
 
   const handlePair = async () => {
     if (!codeIsValid || !consent || pairingBusy) return;
@@ -849,6 +856,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
               </div>
             )}
 
+            {leaseWarning?.pairingId === pairingId && leaseWarning.capability === capability && <div role="status" className="mt-3 rounded-md bg-[var(--color-warning-bg)] px-3 py-2 text-xs text-[var(--color-warning)]">The browser lease could not renew. The pairing may expire if renewal keeps failing.</div>}
             {error && <div role="status" className="mt-3 rounded-md bg-[var(--color-warning-bg)] px-3 py-2 text-xs text-[var(--color-warning)]">{error}</div>}
 
             <section className="mt-4 rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-secondary)] p-3" aria-label="Pi candidate set">

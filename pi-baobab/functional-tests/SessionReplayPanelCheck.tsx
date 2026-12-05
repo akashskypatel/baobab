@@ -4,7 +4,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' = 'replay') {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' = 'replay') {
   setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
@@ -13,6 +13,11 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
 
   const deadline = performance.now() + 20_000;
   const originalFetch = window.fetch;
+  const originalSetInterval = window.setInterval;
+  const originalClearInterval = window.clearInterval;
+  let leaseTick: (() => void) | undefined;
+  let pendingHeartbeat: ((response: Response) => void) | undefined;
+  let oldHeartbeatConsumed = false;
   const streams: { controller: ReadableStreamDefaultController<Uint8Array>; pulls: number; signal: AbortSignal | null }[] = [];
   let tearingDown = false;
   let unexpectedRequests = 0;
@@ -149,6 +154,10 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       }
       if (!tearingDown && url.pathname === '/api/pi/sessions/client-heartbeat' && method === 'POST') {
         heartbeatRequests += 1;
+        if (mode === 'lease' && heartbeatRequests === 1) return new Response(null, { status: 500 });
+        if (mode === 'lease' && heartbeatRequests === 3) {
+          return await new Promise<Response>((resolve) => { pendingHeartbeat = resolve; });
+        }
         return new Response(null, { status: 204 });
       }
       if (!tearingDown && url.pathname === '/api/pi/sessions/candidates/cancel' && method === 'POST') {
@@ -167,6 +176,13 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
 
   try {
     window.fetch = guard;
+    if (mode === 'lease') {
+      window.setInterval = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (timeout === 30_000 && typeof handler === 'function') { leaseTick = () => handler(...args); return -12345; }
+        return originalSetInterval(handler, timeout, ...args);
+      }) as typeof window.setInterval;
+      window.clearInterval = ((id?: number) => { if (id === -12345) { leaseTick = undefined; return; } originalClearInterval(id); }) as typeof window.clearInterval;
+    }
     document.body.append(host);
     state().setPairing({ ...identity, capability: 'fixture-only', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
     root.render(<FixtureRoot />);
@@ -214,7 +230,33 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       passed.push('newer_idle_clears_warning');
     }
 
-    if (mode === 'retirement') {
+    if (mode === 'lease') {
+      setPhase('lease_failure');
+      const warning = 'The browser lease could not renew. The pairing may expire if renewal keeps failing.';
+      await waitFor('lease_warning_missing', () => host.textContent?.includes(warning) === true && !!leaseTick);
+      if (state().connection !== 'connected' || state().error !== null) throw new Error('lease_failure_changed_stream');
+      await sendAndDrain(0, 'snapshot', { ...idle, sequence: 9 });
+      await waitFor('lease_snapshot_missing', () => state().snapshot?.sequence === 9 && host.textContent?.includes(warning) === true);
+      const syncAfterSnapshot = state().lastReceivedAt;
+      leaseTick?.();
+      await waitFor('lease_recovery_missing', () => heartbeatRequests === 2 && host.textContent?.includes(warning) === false);
+      if (state().connection !== 'connected' || state().lastReceivedAt !== syncAfterSnapshot) throw new Error('lease_recovery_changed_stream');
+      leaseTick?.();
+      await waitFor('lease_old_request_missing', () => heartbeatRequests === 3 && !!pendingHeartbeat);
+      state().setPairing({ ...identity, capability: 'fixture-replacement', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
+      await waitFor('lease_replacement_missing', () => streams.length === 2 && heartbeatRequests === 4);
+      await sendAndDrain(1, 'snapshot', idle);
+      await waitFor('lease_replacement_connected', () => state().connection === 'connected');
+      const oldResponse = new Response(null, { status: 500 });
+      oldResponse.json = async () => { oldHeartbeatConsumed = true; return {}; };
+      pendingHeartbeat?.(oldResponse);
+      pendingHeartbeat = undefined;
+      await waitFor('lease_old_response_unconsumed', () => oldHeartbeatConsumed);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await observeCommit();
+      if (host.textContent?.includes(warning) || state().connection !== 'connected' || state().capability !== 'fixture-replacement') throw new Error('lease_old_response_changed_replacement');
+      passed.push('lease_warning_snapshot_recovery_and_replacement');
+    } else if (mode === 'retirement') {
       setPhase('retirement_retry');
       await waitFor('retirement_first_heartbeat_missing', () => heartbeatRequests === 1);
       await reconnect(0);
@@ -295,6 +337,8 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     }
   } finally {
     tearingDown = true;
+    pendingHeartbeat?.(new Response(null, { status: 500 }));
+    pendingHeartbeat = undefined;
     deferredCancel.resolve?.(new Response(null, { status: 500 }));
     delete deferredCancel.resolve;
     try {
@@ -308,16 +352,18 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
         host.remove();
       } finally {
         window.fetch = originalFetch;
+        window.setInterval = originalSetInterval;
+        window.clearInterval = originalClearInterval;
       }
     }
   }
 
-  if (streams.length !== (mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
-      heartbeatRequests !== (mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'retirement' ? 0 : 4) ||
+  if (streams.length !== (mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
+      heartbeatRequests !== (mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
       revokeRequests !== 1 || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
   }
-  if (window.fetch !== originalFetch || host.isConnected || state().capability || state().snapshot ||
+  if (window.fetch !== originalFetch || window.setInterval !== originalSetInterval || window.clearInterval !== originalClearInterval || host.isConnected || state().capability || state().snapshot ||
       state().candidateSet || state().connection !== 'unpaired') throw new Error('fixture_teardown_not_restored');
   return { passed, streamRequests: streams.length, heartbeatRequests, cancelRequests, revokeRequests, unexpectedRequests, teardownRestored: true };
 }
