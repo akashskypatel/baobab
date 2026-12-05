@@ -10,7 +10,7 @@
 - SRS requirements cited from integrated `6ff427d`: `pi-baobab/docs/SRS.md` git blob `634d4e6b2788102453b153f829f4c44e5300dfe7`, SHA-256 `9afe4bcf30afca517e3923fe94c6b3b571e2ccbfd245f740af904ee85f85a7ae`. Worker HEAD SRS blob `f9759dd7885ca3ecddfee0971e3561db41fb98f3` differs; do not cite worker SRS for these rows.
 - Artifact owners: metrics ticket SHA-256 `2d37628b2966230fc216866131d871a2470c8823e0336f02c5263e1b02b298fc`; bench ticket `9b11950981f55b38c9edee6f809e5ebe325689771ee62e6b0f6fcf55a2ef5e4c`; train-ui `37f2614b3a54a08117b21c3ecc3d2bdd70451c607737dc271add9ecbe089fc0f`; production `d03eca3fd0c257c5619b804b36101b1b33efe17f8277411efce75d2efcd9be81`; `contracts.json` `e5e8e4474532a7d3a44decff437d1a98fbf8fd31b6600d9620a68f5842fad1cf`.
 
-Evidence aliases resolve in `RUNTIME-INVENTORY-EVIDENCE.md`:
+Evidence aliases resolve in the historical inventory at `36d9b75:pi-baobab/docs/RUNTIME-INVENTORY-EVIDENCE.md`:
 
 | Alias | Artifact | SHA-256 | Role |
 |---|---|---|---|

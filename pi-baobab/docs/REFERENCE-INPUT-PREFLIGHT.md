@@ -51,4 +51,4 @@ The successful four-case synthetic CLI check used this command:
 & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -NonInteractive -File .\pi-baobab\functional-tests\PiCandidatePreflightOnlyCheck.ps1
 ```
 
-The earlier helper-only six-case pass is recorded in the [runtime contract review](RUNTIME-INFERENCE-CONTRACT-REVIEW.md).
+The earlier helper-only six-case pass is recorded in the runtime contract review (historical `36d9b75:pi-baobab/docs/RUNTIME-INFERENCE-CONTRACT-REVIEW.md`).
