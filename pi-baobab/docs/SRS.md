@@ -2762,7 +2762,7 @@ The scenario identifiers do not identify individual test files or implementation
 | Not assessed | 355 |
 | Remaining requirements | 422 |
 | Functional verification scenarios | 51 |
-| Last tracker update | 2026-12-03 |
+| Last tracker update | 2026-12-04 |
 
 Initial tracker entry: The initial count of zero verified requirements did not establish that implementation work had not started. Static assessment at baseline `b96b9e77699e9784998295c4782474498a6b93db` found existing Baobab conversation and provider code. The baseline contained no Pi extension source. Section 21.2 records the local tool inventory. The inventory does not verify runtime compatibility. No application code or tests ran during that assessment.
 
@@ -2820,7 +2820,7 @@ The tracker shall contain one status for each requirement identifier. The projec
 | ARC-006 | 1 | In progress | `README.md`; `src/App.tsx`; `src/store/useTreeStore.ts`; `src/hooks/useStreamingResponse.ts`; `src/api/providers/registry.ts`; `src/components/pi/PiSessionPanel.tsx`; `server/src/routes/piSessions.ts` | The Baobab panel uses existing interface and state. Browser checks confirm connected display, revoke, and fresh reauthorization. Transport reconnect and complete behavior remain unverified. |
 | ARC-007 through ARC-010 | 4 | Not assessed | — | — |
 | ARC-011 | 1 | In progress | Pi extension source and §21.4 installed-Pi session evidence | Existing Pi session and context APIs are used for selected flows. Check remaining applicable execution, context and session functions. |
-| ARC-012 | 1 | In progress | 1f17727; TRAIN-WORKER-BOUNDARY-REVIEW.md | The bounded transport draft and fake worker fixture exist. Verify the documented interface against actual TypeScript and Python components. |
+| ARC-012 | 1 | In progress | 1f17727; f3ad5c80f90b31d7bbc2ec64d108e79a5dc29c47:pi-baobab/docs/TRAIN-WORKER-BOUNDARY-REVIEW.md (historical file, blob 492bba5f129150453c5d2dfeea0c3df2dec7b1eb) | The bounded transport draft and fake worker fixture exist. Verify the documented interface against actual TypeScript and Python components. |
 | ARC-013 through ARC-015 | 3 | Not assessed | — | — |
 | ARC-016 | 1 | In progress | C:\Users\Akash\.codex\evidence\AGENT_preflight-summary.txt; C:\Users\Akash\.codex\evidence\AGENT_unsloth-runtime-import-20261126-r1_status.json; C:\Users\Akash\.codex\evidence\AGENT_unsloth-runtime-import-20261126-r1_operation-start.json; C:\Users\Akash\.codex\evidence\AGENT_unsloth-runtime-import-20261126-r2_status.json; C:\Users\Akash\.codex\evidence\AGENT_unsloth-runtime-import-20261126-r2_stdout.json; C:\Users\Akash\.codex\evidence\AGENT_unsloth-runtime-import-20261126-r2_stderr.txt; C:\Users\Akash\.codex\evidence\AGENT_unsloth-runtime-import-20261126-r2_cache-cleanup.json | Pi 1.6.1 loaded the extension. The Unsloth r2 import/device probe passed in Python 3.13.17. FastLanguageModel.from_pretrained, get_peft_model, for_training, SFTConfig, and SFTTrainer were callable. CUDA 13.0 saw RTX 4090 (CC 8.9) and RTX 3080 (CC 8.6). R1 failed before Python on unsupported New-Item -LiteralPath syntax. The pip check failure, GPU ordering warning, and two Torch deprecation warnings remain. No model loaded. No training or generation ran. Full Unsloth runtime and training compatibility remain unverified. See section 21.4. |
 | ARC-017 | 1 | In progress | C:\Users\Akash\.codex\evidence\AGENT_preflight-summary.txt; C:\Users\Akash\.codex\tasks\pi-baobab-local-preflight.md; C:\Users\Akash\.codex\evidence\AGENT_pi-baobab-gemma2b-smoke-20261126-r4_status.json; C:\Users\Akash\.codex\evidence\AGENT_pi-baobab-gemma2b-smoke-20261126-r4_models.json; C:\Users\Akash\.codex\evidence\AGENT_pi-baobab-gemma2b-smoke-20261126-r4_completion.json; C:\Users\Akash\.codex\evidence\AGENT_gbench-gemma2b-endpoint-20261126-r4_result.txt | The F16 Gemma model passed one raw 8-token llama.cpp smoke. gBench r4 passed one Windows CPU serving configuration and saved its output. This confirms only that local serving path. No baseline, quality, instruction-following, controller, training, or full FV-049/FV-050 result is established. See section 21.4 and linked reports for the model warning, prior gBench failures, and evidence limits. |
@@ -3124,6 +3124,26 @@ Simulated post-COMMIT acknowledgment loss (supporting evidence; no requirement p
 - Session framing and Last sync (`3666f53`, `53d9282`) passed offline consumer and store fixtures. Delayed control warnings (`0140759`) passed strict typecheck, bundle and the R5 isolated warning-only browser fixture. Browser receipt `AGENT_baobab-session-warning-r5/render-result.json` SHA-256 `A141AC2E4752C1B5878A7639BDCA72A5D01C284A040F6235F4A373F36FE7153D`. Earlier browser failures are retained. This evidence leaves rendered reconnect and live-backend behavior open.
 - Evaluation guards (`723d70b`, `b6843fe`, `8e8f15b`, `1dbdef8`) passed scoped synthetic checks and the recorded no-emit check. The retained gBench r4 artifact checker (`248bbba`) checked saved descriptive inputs without running a new benchmark. Candidate comparison and actual training remain open.
 
+## Owner-approved implementation directions
+
+The following decisions were recorded on 2026-12-05. They guide the initial implementation scope. Mandatory requirements and verification counts remain unchanged. The Traycer Owner Decision Register preserves the approvals and links to affected work.
+
+| Decision | Approved direction |
+|---|---|
+| OD-01 (A) Named principals and credential custody | Start local-only with one named custodian and current credential generation, expiry and revocation checks. This brings the protected-read work forward while leaving remote access off. |
+| OD-02 (A) Sealed storage custody and recovery | Qualify one private Linux filesystem for the first deployment. Require all writers and recovery paths to honor durable staging intent and exact pins. Verify the filesystem contract before using real material. |
+| OD-03 (B) Source rights, consent and withdrawal | Restrict the first slice to verified holders with no delegation. This narrows coverage and reduces the number of authority paths to verify. |
+| OD-04 (B) Dataset publication and examination | Defer workspace examination and prepare receipt publishing first. Direct display of export manifests would disclose member and lineage details outside the minimal view. |
+| OD-05 (A) Training admission transaction | Preserve the existing conditional preference for one transaction. Require named writers and a verified ordering for revocation before adopting it. Keep host reservation, dispatch and proof of stop separate. |
+| OD-06 (A) Managed Windows runtime deployment | Retain the selected one-owner-per-host design and external endpoint default. Qualify a locally administered root and require manual reconciliation after an uncertain stop. |
+| OD-07 (A) Reference stack and reinforcement qualification | Qualify the smallest authorized inference and supervised training sequence first. Keep reinforcement pending its own method, reward, model and host evidence. |
+| OD-08 (A) Deployment approval, evaluation and rollback | Require independent held-out evidence and exact approved immutable adapter identity before activation. Keep the prior active generation pinned until the runtime confirms the new one. |
+| OD-09 (A) Teacher authority and cycle transitions | Keep control leases separate from training-use consent and rights. Require a durable cycle revision and idempotent transition before autonomous operation. |
+| OD-10 (A) Evidence archive custody | Start with the two receipts already scoped in the ticket. Verify bytes, digest and authorized access at the new locator before treating it as durable. |
+| OD-11 (B) Redistribution and release scope | Defer distribution or narrow the proposed scope where rights or qualification evidence are missing. A scope decision does not close unverified requirements. |
+
+The initial record-approval scope excludes delegation (OD-03). Prepare dataset receipts first and defer workspace examination (OD-04). OD-11 grants no distribution authority and selects no specific release subset.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
@@ -3176,6 +3196,16 @@ The project shall remove obsolete source when its removal does not violate compa
 
 The project shall report implementation failures, verification gaps, and unresolved requirements.
 
+
+Evidence reconciliation addendum (2026-12-04; supporting evidence only; no requirement or FV status promotion):
+
+- Session stream framing, feature checkpoint 80bcded5f2b5d7365b751c186c6f2a703fcbfc5d: pi-baobab/functional-tests/SessionStreamFramingCheck.mjs blob 2fca92027ae7b0b44398686aabcf2448d872da86. Receipt SHA-256 5E14D3D141C193962E8B01B35A492FE9C46A4106B02CF06CFDBB75F903FFD88E records synthetic valid-frame PASS in 3.415 seconds; scope is coalesced frames and Unicode-split ordered callbacks. Cleanup is operator-reported. No live transport/store/stop claim.
+- Tool receipt fixture, ffb069aac0f58c43ead4974ec18aa99ca60025b5: server/functional-tests/ToolReceiptSyntheticCheck.ts blob fc13808169aa52c3b8f5f3cd6f53e913d14c403d. Receipt SHA-256 AD42149BA8280DEAB3AA22294E4FCD8F327FFD6F7C672C7F9C29204897F28707 records strict no-emit and Bun PASS for synthetic in-process POST/GET. No durable receipt, current authorization, crash reconciliation, or actual external effects.
+- Portable context capture, 186b7850973249e299439ee2d0d121120f1cc3d2: pi-baobab/functional-tests/context-system-prompt-check.mjs blob 58092ed76f7b2227a286aeaca314c2e9fbc04956. Receipt SHA-256 4C432390D248BC1FB300C1EE3CC994EE8FE8E4BAFD7607E2DEDFCD94AF6E7957 records 446 assertions PASS against portable synthetic capture only; no live context-delivery or provenance claim.
+- Local sealed-object fixture, a97c11b7cef25e7f10fb401003e4c3311bc16e92: server/functional-tests/LocalSealedObjectCheck.ts blob 2bc22f41c027f6295ab12ee97dc67b5a80d65e2d. PASS stdout SHA-256 7BA56D2E0C289C0B3204CAA02A26ED85DFB47F86BEE57AE5F93CF143D3F2B15B. One CRLF-to-LF fixture normalization was reported; cleanup is a separate operator report. Synthetic Linux tmpfs only; no production custody/durability proof.
+- Prepared sealed-pair fixture, 36d9b757c69dc9f372cebcc2c35438e795826626: server/functional-tests/PreparedSealedPairCheck.ts blob 2a26fd6864ef0521dc4cf376adcb30985c295025. PASS stdout SHA-256 44B8F8484BB6E6196D0322D94C6ABD15B79F108148F9A442B2F1FD330DD477E6 for synthetic disposable no-mutation custody only; cleanup operator-reported. No production pin/custody/durability guarantee.
+
+These independently scoped receipts do not establish live, production, crash, authorization, FV, or full acceptance behavior. Requirement counts and statuses are unchanged. Historical documentation removed at 0fa65805b9cd3a3ce587e58686d2c3f3d1a6b5d6 stays archived/referenced at pinned revisions; deleted files are not restored.
 # 23. Development Sequence
 
 The development sequence establishes delivery priorities. It does not define implementation names.
