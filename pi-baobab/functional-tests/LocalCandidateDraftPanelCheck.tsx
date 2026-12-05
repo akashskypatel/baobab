@@ -86,6 +86,15 @@ export async function runLocalCandidateDraftPanelCheck() {
     await waitFor('draft_reopen_missing', () => host.querySelector('textarea')?.value === draft);
     if (state().candidateSet?.branches[0]?.text !== original || !state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) ||
         !host.textContent?.includes(original) || !host.textContent?.includes('Rejected')) throw new Error('original_or_rejection_changed');
+    button('Discard draft')?.click();
+    await waitFor('draft_discard_missing', () => !host.querySelector('textarea') &&
+      !host.querySelector('[aria-label="Kept local draft for Branch 1"]') && !!button('Edit a copy of Branch 1'));
+    if (state().candidateSet?.setId !== candidate.setId || state().candidateSet?.generation !== candidate.setGeneration ||
+        state().candidateSet?.branches[0]?.branchId !== candidate.branchId || state().candidateSet?.branches[0]?.text !== original ||
+        !state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) || !host.textContent?.includes(original) ||
+        !host.textContent?.includes('Rejected')) throw new Error('discard_changed_original_or_rejection');
+    button('Edit a copy of Branch 1')?.click();
+    await waitFor('fresh_copy_missing', () => host.querySelector('textarea')?.value === original);
     send('snapshot', { ...snapshot, sequence: 9 });
     await waitFor('draft_invalidation_missing', () => state().snapshot?.sequence === 9 && state().candidateSet === null &&
       !host.querySelector('textarea') && !host.querySelector('[aria-label="Local draft for Branch 1"]') &&
