@@ -4,6 +4,8 @@
 
 `PiCandidateBoundary.ps1 -PreflightOnly` checks selected runner inputs before the full candidate runner setup. It uses the same `Assert-ApprovedCandidateInputs` function as full-model mode, so the file checks and approved model/template pins do not diverge.
 
+Run this command from the repository root; its relative script path is resolved from the current directory.
+
 Example invocation (not run against installed files):
 
 ```powershell
@@ -11,6 +13,8 @@ Example invocation (not run against installed files):
 ```
 
 Supply `-LlamaServerPath` and `-ModelPath` explicitly. `-ChatTemplatePath` defaults to the reviewed generic base-text template path shown in the runner; pass it explicitly when using a different selection. The preflight returns an actionable missing, unreadable, empty-file, or digest error. It rejects `-PreflightOnly` combined with `-ControlsOnly`, `-SyntheticStreamingOnly`, or `-PartialOutputFailureOnly`.
+
+This runner has no separate tokenizer-path input and does not validate a GGUF tokenizer. The historical gBench HF snapshot was client metadata; it does not establish the tokenizer loaded by a server.
 
 ## What it checks and reads
 
