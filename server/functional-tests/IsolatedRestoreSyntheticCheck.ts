@@ -79,6 +79,26 @@ try {
   unlinkSync(join(packageRoot,'db','baobab.db-wal'));
   assert.equal(restoreSynthetic({...input,restoreRoot:packageRoot}).status,'rejected');
   assert.deepEqual(readdirSync(restoreRoot),['sentinel.bin']);
+  // The candidate is genuinely incompatible, but its manifest and trusted
+  // digest match its exact bytes. The expected schema remains independent.
+  const incompatible = new Database(dbPath, { fileMustExist: true });
+  incompatible.exec('CREATE TABLE unexpected_schema (id TEXT)');
+  incompatible.close();
+  const incompatibleBytes = readFileSync(dbPath);
+  const incompatibleManifest = Buffer.from(JSON.stringify({
+    ...manifest,
+    database: { ...manifest.database, sizeBytes: incompatibleBytes.length, sha256: sha256(incompatibleBytes) },
+  }));
+  writeFileSync(join(packageRoot,'manifest.json'),incompatibleManifest);
+  assert.deepEqual(restoreSynthetic({...input,trustedManifestSha256:sha256(incompatibleManifest)}), {
+    status:'rejected', postPublishVerification:null, error:'Error: database-schema',
+  });
+  assert.deepEqual(readFileSync(dbPath),incompatibleBytes, 'incompatible source DB remains byte-exact');
+  assert.deepEqual(readFileSync(join(packageRoot,'manifest.json')),incompatibleManifest, 'candidate manifest remains byte-exact');
+  assert.deepEqual(readdirSync(restoreRoot),['sentinel.bin'], 'no destination entries added');
+  assert.deepEqual(readFileSync(join(restoreRoot,'sentinel.bin')),sentinel, 'destination sentinel remains byte-exact');
+  writeFileSync(dbPath,dbBytes);
+  writeFileSync(join(packageRoot,'manifest.json'),manifestBytes);
   const blob0=join(packageRoot,'blobs',FIXTURE_LINEAGE.projectId,artifacts[0].fileId,artifacts[0].filename);
   unlinkSync(blob0);
   assert.equal(restoreSynthetic(input).status,'rejected');
