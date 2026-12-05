@@ -320,6 +320,7 @@ let captureHook = async () => true;
 let captureConfirmCalls = 0;
 const captureSignals = [];
 const notifications = [];
+const notificationLevels = [];
 const fetchOriginal = globalThis.fetch;
 globalThis.fetch = async (input, init = {}) => {
   const url = new URL(String(input));
@@ -353,7 +354,7 @@ const ctx = {
     return "SYNTHETIC_CURRENT_EFFECTIVE_SYSTEM_PROMPT";
   },
   ui: {
-    notify: (message) => notifications.push(String(message)),
+    notify: (message, level) => { notifications.push(String(message)); notificationLevels.push(level); },
     confirm: async (title, message, options) => {
       if (title === "Pair this Pi session with Baobab") return true;
       if (title === "Allow one-time access to the public Pi projection, configured tools, and current system prompt?") {
@@ -435,6 +436,22 @@ try {
   await captureWithHook(async () => { throw new Error("synthetic dialog failure"); });
   eq(projectionReads, 0);
 
+  // Consent returned exactly at expiry is refused before any context accessor.
+  const equalityClock = fakeNow;
+  const equalityBefore = { confirms: captureConfirmCalls, projection: projectionReads, allTools: getAllToolsReads,
+    activeTools: getActiveToolsReads, prompt: getSystemPromptReads, requests: fetchCalls.length, notices: notifications.length };
+  try {
+    await captureWithHook(async () => { fakeNow += 60_000; return true; });
+    eq(captureConfirmCalls, equalityBefore.confirms + 1, "expiry_equality_one_confirmation");
+    eq(projectionReads, equalityBefore.projection, "expiry_equality_no_projection");
+    eq(getAllToolsReads, equalityBefore.allTools, "expiry_equality_no_all_tools");
+    eq(getActiveToolsReads, equalityBefore.activeTools, "expiry_equality_no_active_tools");
+    eq(getSystemPromptReads, equalityBefore.prompt, "expiry_equality_no_prompt");
+    eq(fetchCalls.length, equalityBefore.requests, "expiry_equality_no_fetch");
+    eq(notifications.length, equalityBefore.notices + 1, "expiry_equality_one_notice");
+    eq(notifications.at(-1), "Context capture was not performed because consent was declined, expired, or the session changed.");
+    eq(notificationLevels.at(-1), "warning", "expiry_equality_warning_level");
+  } finally { fakeNow = equalityClock; }
   await captureWithHook(async () => { fakeNow += 60_001; return true; });
   eq(projectionReads, 0);
   fakeNow = 1_000_000;
