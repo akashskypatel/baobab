@@ -4,7 +4,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' = 'replay') {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' = 'replay') {
   setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
@@ -214,6 +214,33 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       passed.push('newer_idle_clears_warning');
     }
 
+    if (mode === 'retirement') {
+      setPhase('retirement_retry');
+      await waitFor('retirement_first_heartbeat_missing', () => heartbeatRequests === 1);
+      await reconnect(0);
+      const oldSignal = streams[1].signal;
+      if (!oldSignal || oldSignal.aborted) throw new Error('retirement_old_signal_invalid');
+      state().clearPairing('revoked', identity.pairingId);
+      await waitFor('retirement_old_signal_not_aborted', () => oldSignal.aborted && state().connection === 'revoked' && !state().capability);
+      const replacement = { ...identity, pairingId: 'fixture-pair-b', pairEpoch: 'fixture-epoch-b' };
+      state().setPairing({ ...replacement, capability: 'replacement-fixture', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
+      await waitFor('retirement_replacement_stream_missing', () => streams.length === 3 && heartbeatRequests === 2);
+      if (!streams[2].signal || streams[2].signal === oldSignal || streams[2].signal.aborted) throw new Error('retirement_new_signal_invalid');
+      setPhase('retirement_wrong_epoch');
+      await sendAndDrain(2, 'snapshot', { ...idle, ...replacement, pairEpoch: identity.pairEpoch, sequence: 10 });
+      if (state().connection !== 'connecting' || state().snapshot !== null || state().candidateSet !== null ||
+          state().pairingId !== replacement.pairingId || state().pairEpoch !== replacement.pairEpoch) {
+        throw new Error('retirement_wrong_epoch_accepted');
+      }
+      setPhase('retirement_accept');
+      const replacementText = 'synthetic replacement epoch nine';
+      const accepted = { ...idle, ...replacement, sequence: 9,
+        entries: [{ id: 'V9', parentId: null, role: 'user' as const, text: replacementText }] };
+      await sendAndDrain(2, 'snapshot', accepted);
+      await waitFor('retirement_replacement_not_rendered', () => state().connection === 'connected' &&
+        JSON.stringify(state().snapshot) === JSON.stringify(accepted) && host.textContent?.includes(replacementText) === true);
+      passed.push('retired_signal_wrong_epoch_rejected_replacement_rendered');
+    } else {
     setPhase('immediate_failure');
     const warningStream = mode === 'warnings' ? 0 : 3;
     send(warningStream, 'candidate', candidate);
@@ -265,6 +292,7 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     await settleDeferredFailure();
     if (host.textContent?.includes('Baobab could not send Stop all.')) throw new Error('replacement_shows_late_stop_warning');
     passed.push('replacement_ignores_late_stop_failure');
+    }
   } finally {
     tearingDown = true;
     deferredCancel.resolve?.(new Response(null, { status: 500 }));
@@ -284,7 +312,9 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     }
   }
 
-  if (streams.length !== (mode === 'warnings' ? 1 : 4) || heartbeatRequests !== 1 || cancelRequests !== 4 || revokeRequests !== 1 || unexpectedRequests !== 0) {
+  if (streams.length !== (mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
+      heartbeatRequests !== (mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'retirement' ? 0 : 4) ||
+      revokeRequests !== 1 || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
   }
   if (window.fetch !== originalFetch || host.isConnected || state().capability || state().snapshot ||
