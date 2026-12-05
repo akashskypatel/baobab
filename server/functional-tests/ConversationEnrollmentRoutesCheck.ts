@@ -33,18 +33,21 @@ async function run(): Promise<void> {
     assert.equal(anonymousChallenge.statusCode, 401);
     assert.equal(anonymousChallenge.headers["cache-control"], "no-store");
 
-    async function pair(label: string): Promise<{ capability: string }> {
+    async function pair(label: string): Promise<{ capability: string; bridgeToken: string; pairingId: string; bridgeId: string; sessionId: string; pairEpoch: string }> {
       const code = randomBytes(16).toString("hex").toUpperCase();
       const bridgeToken = randomBytes(32).toString("hex");
+      const pairingId = randomUUID();
+      const bridgeId = `bridge-${label}`;
+      const sessionId = `session-${label}`;
       const registration = await app.inject({
         method: "POST",
         url: "/api/pi/pairings",
         headers: host,
         payload: {
           protocolVersion: 1,
-          pairingId: randomUUID(),
-          bridgeId: `bridge-${label}`,
-          sessionId: `session-${label}`,
+          pairingId,
+          bridgeId,
+          sessionId,
           pairingCodeHash: digest(code),
           bridgeTokenHash: digest(bridgeToken),
         },
@@ -60,13 +63,39 @@ async function run(): Promise<void> {
       assert.equal(claim.headers["cache-control"], "no-store");
       const body = claim.json();
       assert.equal(typeof body.capability, "string");
-      return { capability: body.capability as string };
+      assert.equal(typeof body.pairEpoch, "string");
+      return { capability: body.capability as string, bridgeToken, pairingId, bridgeId, sessionId, pairEpoch: body.pairEpoch as string };
     }
 
     const pairA = await pair("a");
     const pairB = await pair("b");
     const authA = { ...host, authorization: `Bearer ${pairA.capability}` };
     const authB = { ...host, authorization: `Bearer ${pairB.capability}` };
+
+    const bridgeA = { ...host, authorization: `Bearer ${pairA.bridgeToken}` };
+    const snapshot8 = { protocolVersion: 1, pairingId: pairA.pairingId, bridgeId: pairA.bridgeId,
+      sessionId: pairA.sessionId, pairEpoch: pairA.pairEpoch, sequence: 8, state: "idle", entryCount: 1,
+      entries: [{ id: "entry-8", parentId: null, role: "user", text: "synthetic eight" }] };
+    const postSnapshot = (payload: typeof snapshot8) => app.inject({ method: "POST", url: "/api/pi/sessions/snapshot", headers: bridgeA, payload });
+    const getSnapshot = () => app.inject({ method: "GET", url: "/api/pi/sessions/snapshot", headers: authA });
+    assert.equal((await postSnapshot(snapshot8)).statusCode, 204, "accept snapshot 8");
+    const accepted8 = await getSnapshot();
+    assert.equal(accepted8.statusCode, 200);
+    assert.deepEqual(accepted8.json(), snapshot8);
+    for (const rejected of [snapshot8, { ...snapshot8, entries: [{ ...snapshot8.entries[0], text: "synthetic conflict" }] },
+      { ...snapshot8, sequence: 7 }, { ...snapshot8, sequence: 9, pairEpoch: "other-epoch" }]) {
+      const response = await postSnapshot(rejected);
+      assert.equal(response.statusCode, 400, "reject noncurrent snapshot");
+      assert.deepEqual(response.json(), { error: "invalid_session_snapshot" });
+      const retained = await getSnapshot();
+      assert.equal(retained.statusCode, 200);
+      assert.deepEqual(retained.json(), snapshot8, "retain accepted snapshot after rejection");
+    }
+    const snapshot9 = { ...snapshot8, sequence: 9, entries: [{ ...snapshot8.entries[0], text: "synthetic nine" }] };
+    assert.equal((await postSnapshot(snapshot9)).statusCode, 204, "accept snapshot 9");
+    const accepted9 = await getSnapshot();
+    assert.equal(accepted9.statusCode, 200);
+    assert.deepEqual(accepted9.json(), snapshot9);
 
     const oversizedMarker = "SYNTHETIC_ENROLLMENT_INPUT_MUST_NOT_ECHO";
     const oversized = await app.inject({
