@@ -590,6 +590,78 @@ try {
   eq(snapshotPosts, before.posts);
   eq(notifications.length, before.notifications + 1);
   eq(notifications.at(-1), "Context capture requires an approved pair and a current idle session.");
+  // Reset the limited fixture and establish a fresh connected idle synthetic pair.
+  await command("disable", ctx);
+  const previousBranchOverride = branchOverride;
+  try {
+    branchOverride = null;
+    const targetPriorPosts = snapshotPosts;
+    await pair();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    eq(snapshotPosts, targetPriorPosts + 1, "target_fresh_one_snapshot");
+    eq(snapshotObserved.at(-1).state, "idle", "target_fresh_idle");
+    const freshStatusRequests = fetchCalls.length;
+    await command("status", ctx);
+    eq(fetchCalls.length, freshStatusRequests, "target_fresh_status_no_fetch");
+    ok(notifications.at(-1).startsWith("Baobab is connected to this Pi session."));
+    // A provider collision binds request metadata without starting a model or changing a provider.
+    const previousRegistry = ctx.modelRegistry;
+    const previousRegister = api.registerProvider;
+    const previousUnregister = api.unregisterProvider;
+    let providerRegistrations = 0;
+    api.registerProvider = () => { providerRegistrations++; throw new Error("unexpected provider registration"); };
+    let registryReads = 0;
+    let providerRemovals = 0;
+    let modelCalls = 0;
+    ctx.modelRegistry = {
+      getProvider: () => { registryReads++; return {}; },
+      streamSimple: () => { modelCalls++; throw new Error("unexpected synthetic model call"); },
+    };
+    api.unregisterProvider = () => { providerRemovals++; throw new Error("unexpected provider removal"); };
+    try {
+      const targetBefore = { requests: fetchCalls.length, providers: providerRegistrations, notices: notifications.length };
+      await command("candidate http://127.0.0.1:9931 target-reset-model 8", ctx);
+      eq(registryReads, 1, "target_collision_checked");
+      eq(notifications.length, targetBefore.notices + 1, "target_collision_one_notice");
+      eq(notifications.at(-1), "The Baobab candidate provider is already in use. No provider was replaced.");
+      eq(notificationLevels.at(-1), "warning");
+      eq(fetchCalls.length, targetBefore.requests, "target_candidate_no_fetch");
+      eq(providerRegistrations, targetBefore.providers, "target_no_provider_registration");
+      eq(providerRemovals, 0, "target_no_provider_removal");
+      eq(modelCalls, 0, "target_no_model_call");
+      const boundNotices = notifications.length;
+      await command("status", ctx);
+      eq(notifications.length, boundNotices + 1, "target_bound_one_status");
+      eq(notificationLevels.at(-1), "info");
+      includes(notifications.at(-1), 'Configured origin/model: "http://127.0.0.1:9931" model "target-reset-model" (request target only)');
+      includes(notifications.at(-1), "Actual endpoint/server/model identity: UNKNOWN");
+      includes(notifications.at(-1), "Engine support: UNKNOWN for all 11 listed capabilities.");
+      eq(fetchCalls.length, targetBefore.requests, "target_bound_status_no_fetch");
+      const invalidNotices = notifications.length;
+      await command("candidate malformed", ctx);
+      eq(notifications.length, invalidNotices + 1, "target_invalid_one_notice");
+      eq(notifications.at(-1), "Use /baobab candidate <local-server-url> <model-id> <output-tokens> [--branches 1|2].");
+      eq(notificationLevels.at(-1), "warning");
+      const resetNotices = notifications.length;
+      await command("status", ctx);
+      eq(notifications.length, resetNotices + 1, "target_reset_one_status");
+      eq(notificationLevels.at(-1), "info");
+      includes(notifications.at(-1), "Configured origin/model: UNKNOWN (no current candidate request bound)");
+      includes(notifications.at(-1), "Actual endpoint/server/model identity: UNKNOWN");
+      includes(notifications.at(-1), "Engine support: UNKNOWN for all 11 listed capabilities.");
+      excludes(notifications.at(-1), "127.0.0.1:9931");
+      excludes(notifications.at(-1), "target-reset-model");
+      eq(fetchCalls.length, targetBefore.requests, "target_reset_no_fetch");
+      eq(registryReads, 1, "target_invalid_no_registry_read");
+      eq(providerRegistrations, targetBefore.providers, "target_reset_no_provider_registration");
+      eq(providerRemovals, 0, "target_reset_no_provider_removal");
+      eq(modelCalls, 0, "target_reset_no_model_call");
+    } finally {
+      if (previousRegister === undefined) delete api.registerProvider; else api.registerProvider = previousRegister;
+      if (previousRegistry === undefined) delete ctx.modelRegistry; else ctx.modelRegistry = previousRegistry;
+      if (previousUnregister === undefined) delete api.unregisterProvider; else api.unregisterProvider = previousUnregister;
+    }
+  } finally { branchOverride = previousBranchOverride; }
   console.log(JSON.stringify({ assertions, scope: "dynamic synthetic codec and registered-command checks with intercepted loopback API stubs; no live Pi session, provider, or generation" }));
 } finally {
   try { await command("disable", ctx); } catch {}
