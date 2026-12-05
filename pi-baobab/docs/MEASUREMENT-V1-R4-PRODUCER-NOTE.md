@@ -42,7 +42,7 @@ Contract register fields remain `operation`, `hardware`, `model`, `workload`, `m
 | `baseline` | `MeasurementRef` or `null`, required key | Optional reference to a baseline measurement for an explicitly declared comparison; immutable records do not each require non-null `baseline`/`threshold`. |
 | `threshold` | `{operator:"<"|"<="|">"|">=", value:number, unit:Unit, target:"candidate_value"|"delta", policyRef:string}` or `null`, required key | Optional agreed threshold/policy reference; the reviewed policy declares whether it targets candidate value or delta. Never invented by the producer; not an acceptance decision by itself. |
 | `evidenceRef` | `{ref:string, sha256:string}` or `null`, required key | Reported measurement evidence: for r4 reported P50/validity this is the summary digest. |
-| `sampleEvidenceRef` | `{ref:string, sha256:string}` or `null`, required key | Underlying samples when they differ from reported aggregates; for r4 this is the performance JSON. It is not a raw conversation/output capture. |
+| `sampleEvidenceRef` | `{ref:string, sha256:string}` or `null`, required key | Metric-specific underlying samples when retained; otherwise `null`. The r4 performance JSON contains request timing/token arrays, not inter-chunk samples or raw conversation/output. |
 
 Acceptance is not encoded by non-null `baseline`/`threshold` on immutable measurement records. A reviewed comparison/policy record references the exact `measurementRef` of the baseline and candidate, repeats the matched metric/unit/conditions, and declares the threshold `target` as `candidate_value` or `delta`. A baseline measurement does not need its own earlier baseline.
 
@@ -95,9 +95,11 @@ Proposed valid descriptive observation with `baseline`/`threshold` null. Train U
   "baseline": null,
   "threshold": null,
   "evidenceRef": { "ref": "r4:summary-json", "sha256": "2EE836F35FB895B64FA00A99D9923D44ED6A728A93A32CF132D9AC2245C706C9" },
-  "sampleEvidenceRef": { "ref": "r4:performance-json", "sha256": "B511B20388135B8DDF77FB90DBC1E87C1B808711202648A906B60CD676BB5BA0" }
+  "sampleEvidenceRef": null
 }
 ```
+
+The summary reports inter-chunk P50 and its validity; the retained performance JSON has no inter-chunk sample array, so that P50 cannot be independently recomputed from it. The exact observation time is unknown; launcher start and cleanup end are run bounds, not the metric observation timestamp.
 
 Notes on this record: `128` is the planned requested input length and `167` is the realized templated input-token outcome; do not collapse them or treat the outcome as a planned control. `profileId` is `null` because no distinct exact profile ID is evidenced; `preset:"quick"` remains the preset. `plannedWarmupIterations:1` is configured protocol while `warmupRequestsObserved:2`/`warmupIterationsObserved:1` are recorded outcomes. `concurrency:1` and the single measured iteration are recorded r4 conditions, not a current capacity claim. `inter_chunk_latency` is the r4 inter-chunk metric; it is not verified inter-token latency.
 
