@@ -30,6 +30,16 @@ assert.deepEqual(decideToolAction(request, null, approval, 1000), permissionDeni
 const read: ToolRequestBinding = { ...request, effectClass: "read-only" };
 assert.deepEqual(decideToolAction(read, { ...facts, binding: read }, null, 1000),
   { version: 1, outcome: "allow", binding: read, approval: null, expiresAtMs: null }, "authorized read");
+for (const readOnlyPolicy of ["denied", "unknown"] as const) {
+  assert.deepEqual(decideToolAction(read, { ...facts, binding: read, readOnlyPolicy }, null, 1000),
+    { version: 1, outcome: "deny", reason: "read-policy-denied" }, `read policy ${readOnlyPolicy}`);
+}
+assert.deepEqual(decideToolAction(request, { ...facts, piPermission: "unknown" }, approval, 1000),
+  permissionDenied, "unknown Pi permission");
+assert.deepEqual(decideToolAction(request, { ...facts, osRestriction: "unknown" }, approval, 1000),
+  permissionDenied, "unknown OS restriction");
+assert.deepEqual(decideToolAction(request, facts, null, 1000),
+  { version: 1, outcome: "deny", reason: "approval-required" }, "missing approval");
 
 for (const replacement of [
   { ...request, sessionRevision: { ...request.sessionRevision, acceptedSnapshotSequence: 1 } },
