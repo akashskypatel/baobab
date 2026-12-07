@@ -1157,12 +1157,12 @@ async function finishCandidateBranch(
   await branch.terminalPromise;
 }
 
-async function cancelCandidateSet(pair: PairSession, errorCode: CandidateErrorCode = "stale_session"): Promise<void> {
+async function cancelCandidateSet(pair: PairSession, errorCode: CandidateErrorCode = "stale_session"): Promise<boolean> {
   const set = pair.candidateSet;
-  if (!set) return;
+  if (!set) return false;
   if (set.branches.every((branch) => branch.terminal)) {
     if (set.completion) await set.completion;
-    return;
+    return false;
   }
   set.stopRequested = true;
   set.controller.abort(errorCode);
@@ -1172,6 +1172,7 @@ async function cancelCandidateSet(pair: PairSession, errorCode: CandidateErrorCo
     }
   }
   if (set.completion) await set.completion;
+  return true;
 }
 
 async function readCandidateSetStatus(
@@ -1633,8 +1634,8 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
         void operation.catch(() => undefined);
       }
       else if (command === "cancel") {
-        if (activePair) await cancelCandidateSet(activePair, "user_cancelled");
-        ctx.ui.notify("The candidate set was stopped.", "info");
+        const stopped = activePair ? await cancelCandidateSet(activePair, "user_cancelled") : false;
+        ctx.ui.notify(stopped ? "The candidate set was stopped." : "There is no active candidate set to stop.", "info");
       }
       else if (command === "disable") {
         await stopPair("user_disabled", true);

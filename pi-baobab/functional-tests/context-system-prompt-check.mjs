@@ -412,9 +412,29 @@ async function captureWithHook(hook) {
   captureHook = hook;
   return command("capture-context", ctx);
 }
+async function assertCancelWithoutActiveSet(label) {
+  const before = { requests: fetchCalls.length, notices: notifications.length };
+  const previousRegister = api.registerProvider;
+  const previousUnregister = api.unregisterProvider;
+  let mutations = 0;
+  api.registerProvider = () => { mutations++; };
+  api.unregisterProvider = () => { mutations++; };
+  try {
+    await command("cancel", ctx);
+    eq(fetchCalls.length, before.requests, `${label}_no_fetch`);
+    eq(mutations, 0, `${label}_no_provider_mutation`);
+    eq(notifications.length, before.notices + 1, `${label}_one_notice`);
+    eq(notifications.at(-1), "There is no active candidate set to stop.", `${label}_notice`);
+    eq(notificationLevels.at(-1), "info", `${label}_level`);
+  } finally {
+    if (previousRegister === undefined) delete api.registerProvider; else api.registerProvider = previousRegister;
+    if (previousUnregister === undefined) delete api.unregisterProvider; else api.unregisterProvider = previousUnregister;
+  }
+}
 try {
   registerBaobabExtension(api);
   command = handlers.get("baobab");
+  await assertCancelWithoutActiveSet("cancel_unpaired");
   ctx.hasUI = false;
   await command("capture-context", ctx);
   eq(projectionReads, 0);
@@ -424,6 +444,8 @@ try {
   eq(getAllToolsReads, 0);
   eq(getActiveToolsReads, 0);
   await pair();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await assertCancelWithoutActiveSet("cancel_paired_without_set");
   idle = false;
   const idleFalseBeforeConfirmCalls = captureConfirmCalls;
   await command("capture-context", ctx);
