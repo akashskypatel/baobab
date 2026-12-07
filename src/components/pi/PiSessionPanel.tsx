@@ -199,6 +199,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
   const mounted = useRef(false);
   const streamAttempt = useRef(0);
   const claimController = useRef<AbortController | null>(null);
+  const revokeOperation = useRef(0);
   const streamController = useRef<AbortController | null>(null);
   const heartbeatController = useRef<AbortController | null>(null);
   const pairingCodeRef = useRef('');
@@ -224,6 +225,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      revokeOperation.current += 1;
       claimController.current?.abort();
       claimController.current = null;
       streamController.current?.abort();
@@ -243,7 +245,11 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
   }, []);
 
   useLayoutEffect(() => {
-    const unsubscribe = usePiSessionStore.subscribe((state) => {
+    const unsubscribe = usePiSessionStore.subscribe((state, previous) => {
+      if (state.capability && (state.capability !== previous.capability || state.pairingId !== previous.pairingId)) {
+        revokeOperation.current += 1;
+        setPairingError((error) => error === 'Baobab could not confirm revocation. The Pi lease will expire if it cannot renew.' ? null : error);
+      }
       const draft = localCandidateDraftRef.current;
       if (!draft) return;
       const currentDraft = localCandidateDraftForStoreTransition(draft, state);
@@ -380,6 +386,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
 
   const handlePair = async () => {
     if (!codeIsValid || !consent || pairingBusy) return;
+    revokeOperation.current += 1;
     setPairingBusy(true);
     setPairingError(null);
     const controller = new AbortController();
@@ -411,6 +418,8 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     const current = usePiSessionStore.getState();
     if (!current.capability || !current.pairingId) return;
     const capability = current.capability;
+    const operation = ++revokeOperation.current;
+    setPairingError(null);
     setCandidateError(null);
     updateLocalCandidateDraft(null);
     setLocalCandidateDraftNotice({ kind: 'status', text: 'Local draft cleared with pairing revocation. Original output was not modified.' });
@@ -418,7 +427,10 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
     heartbeatController.current?.abort();
     clearPairing('revoked', current.pairingId);
     void revokePiSession(capability).catch(() => {
-      if (mounted.current) setPairingError('Baobab could not confirm revocation. The Pi lease will expire if it cannot renew.');
+      const latest = usePiSessionStore.getState();
+      if (mounted.current && revokeOperation.current === operation && !latest.capability && latest.connection === 'revoked') {
+        setPairingError('Baobab could not confirm revocation. The Pi lease will expire if it cannot renew.');
+      }
     });
   };
 

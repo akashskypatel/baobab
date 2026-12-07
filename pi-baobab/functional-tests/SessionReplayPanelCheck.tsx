@@ -4,7 +4,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' = 'replay') {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' = 'replay') {
   setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
@@ -25,6 +25,11 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
   let cancelRequests = 0;
   const deferredCancel: { resolve?: (response: Response) => void } = {};
   let revokeRequests = 0;
+  let claimRequests = 0;
+  let activePairingCancels = 0;
+  let teardownPairingCancels = 0;
+  let revokeResolve: ((response: Response) => void) | undefined;
+  let claimResolve: ((response: Response) => void) | undefined;
   let commitWitness: (() => void) | undefined;
   const passed: string[] = [];
   const encoder = new TextEncoder();
@@ -165,6 +170,18 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
         if (cancelRequests === 1) return new Response(null, { status: 500 });
         return await new Promise<Response>((resolve) => { deferredCancel.resolve = resolve; });
       }
+      if (mode === 'revoke' && !tearingDown && url.pathname === '/api/pi/pairings/claim' && method === 'POST') {
+        claimRequests += 1;
+        return await new Promise<Response>((resolve) => { claimResolve = resolve; });
+      }
+      if (mode === 'revoke' && url.pathname === '/api/pi/pairings/cancel' && method === 'POST') {
+        if (tearingDown) teardownPairingCancels += 1; else activePairingCancels += 1;
+        return new Response(null, { status: 204 });
+      }
+      if (mode === 'revoke' && !tearingDown && url.pathname === '/api/pi/sessions/revoke' && method === 'POST') {
+        revokeRequests += 1;
+        return await new Promise<Response>((resolve) => { revokeResolve = resolve; });
+      }
       if (tearingDown && url.pathname === '/api/pi/sessions/revoke' && method === 'POST') {
         revokeRequests += 1;
         return new Response(null, { status: 204 });
@@ -230,7 +247,60 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       passed.push('newer_idle_clears_warning');
     }
 
-    if (mode === 'lease') {
+    if (mode === 'revoke') {
+      setPhase('revoke_current');
+      const warning = 'Baobab could not confirm revocation. The Pi lease will expire if it cannot renew.';
+      const button = (label: string) => Array.from(host.querySelectorAll('button')).find((item) => item.textContent?.trim() === label);
+      const failRevoke = async () => {
+        const resolve = revokeResolve;
+        if (!resolve) throw new Error('revoke_response_missing');
+        revokeResolve = undefined;
+        let consumed = false;
+        const response = new Response(null, { status: 500 });
+        response.json = async () => { consumed = true; return {}; };
+        resolve(response);
+        await waitFor('revoke_response_unconsumed', () => consumed);
+        await new Promise<void>((done) => setTimeout(done, 0));
+        await observeCommit();
+      };
+      button('Revoke pairing and clear snapshot')?.click();
+      await waitFor('revoke_current_request_missing', () => revokeRequests === 1 && !!revokeResolve);
+      await failRevoke();
+      await waitFor('revoke_current_warning_missing', () => host.textContent?.includes(warning) === true);
+      state().setPairing({ ...identity, capability: 'fixture-intermediate', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
+      state().clearPairing('revoked', identity.pairingId);
+      await new Promise<void>((done) => setTimeout(done, 0));
+      await observeCommit();
+      if (host.textContent?.includes(warning)) throw new Error('revoke_published_warning_after_replacement');
+      state().setPairing({ ...identity, capability: 'fixture-second', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
+      await waitFor('revoke_second_pair_missing', () => streams.length === 2 && !!button('Revoke pairing and clear snapshot'));
+      button('Revoke pairing and clear snapshot')?.click();
+      await waitFor('revoke_old_request_missing', () => revokeRequests === 2 && !!revokeResolve);
+      await waitFor('revoke_pair_controls_missing', () => !!host.querySelector('#pi-pairing-code') && !!host.querySelector('input[type="checkbox"]'));
+      const input = host.querySelector<HTMLInputElement>('#pi-pairing-code');
+      const checkbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      if (!input || !checkbox) throw new Error('revoke_pair_controls_missing');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, 'A'.repeat(32));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      checkbox.click();
+      await waitFor('revoke_claim_button_missing', () => button('Approve and connect')?.disabled === false);
+      button('Approve and connect')?.click();
+      await waitFor('revoke_claim_missing', () => claimRequests === 1 && !!claimResolve);
+      await failRevoke();
+      if (host.textContent?.includes(warning)) throw new Error('revoke_warning_after_claim');
+      claimResolve?.(new Response(JSON.stringify({ error: 'synthetic claim failure' }), { status: 500 }));
+      claimResolve = undefined;
+      await waitFor('revoke_claim_error_missing', () => host.textContent?.includes('synthetic claim failure') === true);
+      state().setPairing({ ...identity, capability: 'fixture-third', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
+      await waitFor('revoke_third_pair_missing', () => streams.length === 3 && !!button('Revoke pairing and clear snapshot'));
+      button('Revoke pairing and clear snapshot')?.click();
+      await waitFor('revoke_replacement_request_missing', () => revokeRequests === 3 && !!revokeResolve);
+      state().setPairing({ ...identity, capability: 'fixture-fourth', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
+      state().clearPairing('revoked', identity.pairingId);
+      await failRevoke();
+      if (host.textContent?.includes(warning)) throw new Error('revoke_warning_after_replacement');
+      passed.push('current_revoke_warning_and_stale_revoke_suppression');
+    } else if (mode === 'lease') {
       setPhase('lease_failure');
       const warning = 'The browser lease could not renew. The pairing may expire if renewal keeps failing.';
       await waitFor('lease_warning_missing', () => host.textContent?.includes(warning) === true && !!leaseTick);
@@ -337,6 +407,8 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     }
   } finally {
     tearingDown = true;
+    revokeResolve?.(new Response(null, { status: 204 }));
+    claimResolve?.(new Response(null, { status: 500 }));
     pendingHeartbeat?.(new Response(null, { status: 500 }));
     pendingHeartbeat = undefined;
     deferredCancel.resolve?.(new Response(null, { status: 500 }));
@@ -358,9 +430,10 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     }
   }
 
-  if (streams.length !== (mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
-      heartbeatRequests !== (mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
-      revokeRequests !== 1 || unexpectedRequests !== 0) {
+  if (streams.length !== (mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
+      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
+      revokeRequests !== (mode === 'revoke' ? 3 : 1) ||
+      (mode === 'revoke' && (activePairingCancels !== 1 || teardownPairingCancels !== 1)) || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
   }
   if (window.fetch !== originalFetch || window.setInterval !== originalSetInterval || window.clearInterval !== originalClearInterval || host.isConnected || state().capability || state().snapshot ||
