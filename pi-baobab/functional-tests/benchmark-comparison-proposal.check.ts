@@ -22,6 +22,8 @@ for (const invalid of [
   { ...candidate, sample: { count: 19, required: 20, partial: false } },
   { ...candidate, sample: { count: 20, required: 20, partial: true } },
   { ...candidate, controls: { ...candidate.controls, model: 'unknown' } },
+  { ...candidate, controls: { ...candidate.controls, dataset: 'fixture:other-dataset' } },
+  { ...candidate, controls: { ...candidate.controls, scoring: 'fixture:other-scoring' } },
   { ...candidate, controls: { ...candidate.controls, contextTokens: 1024 } },
   { ...candidate, controls: { ...candidate.controls, contextTokens: 143 } },
   { ...candidate, controls: { ...candidate.controls, cache: undefined } },
