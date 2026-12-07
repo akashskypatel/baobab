@@ -3175,6 +3175,15 @@ The following decisions were recorded on 2026-12-05. They guide the initial impl
 
 The initial record-approval scope excludes delegation (OD-03). Prepare dataset receipts first and defer workspace examination (OD-04). OD-11 grants no distribution authority and selects no specific release subset.
 
+Bounded updates after the preceding checkpoint (supporting implementation and verification evidence only; no requirement promotion):
+
+- Training sequence shape: fixture `pi-baobab/functional-tests/training-config-preflight.check.ts` at `2ba9d93` adds zero, maximum-safe-integer, and first-unsafe-integer sequence-length cases. One pinned Bun pass was reported. This checks input shape, not supported trainer capacity or actual training.
+- Operator target wording: `d8dd2c2` changes the capability report label from “Configured” to “Last requested” and clarifies that it is request metadata; actual endpoint/server/model identity and engine support remain UNKNOWN. The pinned Bun check reported 513 synthetic assertions. Actual runtime identity remains unverified.
+- No-active-set cancel: `7136131` adds `context-system-prompt-check.mjs` assertions that `/baobab cancel` for unpaired and paired-without-set contexts makes no fetch/provider mutation and emits one informational notice. The retained terminal-set path was inspected in source only. Worker reports 523 synthetic assertions with receipt `33AAABC6…`; Main checked the receipt hash and PID absence. No live API, OS egress, or external cancellation was exercised.
+- Dataset rights revision: `DatasetVersionContractCheck.ts` at `f72a5c3` adds a synthetic supplied-rights r2 versus stale-rights r1 contract case; producer remains `dataset-version.ts` blob `3adee44a3574fa7ac383bc0a250e628bfbce07ee`. Worker reports PASS42 and stdout prefix `63936E8A…`; cleanup is separately operator-reported. This does not establish live rights authority, persistence, training, withdrawal, retention, or holds.
+
+These additions do not change SRS requirement totals or statuses, parent/FV/SEC dispositions, or the OD-10 blocker for the two scoped receipt archives.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
