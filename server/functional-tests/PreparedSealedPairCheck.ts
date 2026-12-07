@@ -81,6 +81,32 @@ try {
   stagingUnchanged(missingInventory);
   assert.equal(prepareAndRecord(inventory, source, extract), "committed");
   const fh = publicationFingerprintV1(inventory, source, extract);
+  const beforeRollback = {
+    operation: observer.prepare("SELECT * FROM sealed_catalog_ops_v1 WHERE scope=? AND op_id=?").get(inventory.scope, inventory.opId),
+    pins: observer.prepare("SELECT * FROM sealed_catalog_pins_v1 WHERE scope=? AND op_id=? ORDER BY role").all(inventory.scope, inventory.opId),
+    receipts: observer.prepare("SELECT * FROM sealed_catalog_receipts_v1 WHERE scope=? AND op_id=?").all(inventory.scope, inventory.opId),
+    audit: observer.prepare("SELECT * FROM sealed_catalog_audit_v1 WHERE scope=? AND op_id=? ORDER BY phase").all(inventory.scope, inventory.opId),
+  };
+  assert.deepEqual(observer.prepare("SELECT state,revision FROM sealed_catalog_ops_v1 WHERE scope=? AND op_id=?")
+    .get(inventory.scope, inventory.opId), { state: "sealed", revision: 1 });
+  assert.deepEqual(observer.prepare("SELECT state FROM sealed_catalog_pins_v1 WHERE scope=? AND op_id=? ORDER BY role")
+    .all(inventory.scope, inventory.opId), [{ state: "held" }, { state: "held" }]);
+  assert.deepEqual(beforeRollback.receipts, []);
+  writer.exec("CREATE TRIGGER prepared_fail_publish BEFORE INSERT ON sealed_catalog_audit_v1 WHEN NEW.phase='publish' AND NEW.scope='scope-a' AND NEW.op_id='op-1' BEGIN SELECT RAISE(ABORT,'fixture'); END");
+  assert.deepEqual(commitExactReference({ db: writer, scope: inventory.scope, opId: inventory.opId,
+    inventoryFingerprint: ih, finalFingerprint: fh, expectedRevision: 1, resolveAuthority: allow }), { status: "rolled-back" });
+  assert.deepEqual({
+    operation: observer.prepare("SELECT * FROM sealed_catalog_ops_v1 WHERE scope=? AND op_id=?").get(inventory.scope, inventory.opId),
+    pins: observer.prepare("SELECT * FROM sealed_catalog_pins_v1 WHERE scope=? AND op_id=? ORDER BY role").all(inventory.scope, inventory.opId),
+    receipts: observer.prepare("SELECT * FROM sealed_catalog_receipts_v1 WHERE scope=? AND op_id=?").all(inventory.scope, inventory.opId),
+    audit: observer.prepare("SELECT * FROM sealed_catalog_audit_v1 WHERE scope=? AND op_id=? ORDER BY phase").all(inventory.scope, inventory.opId),
+  }, beforeRollback, "failed metadata handoff leaves exact independent state unchanged");
+  assert.equal(writer.inTransaction, false);
+  assert.deepEqual(verifyVersion({ root, versionId: sourceId, digest, byteLength: bytes.length }),
+    { status: "verified", versionId: sourceId, digestProfile: "sha256-raw-v1", digest, byteLength: bytes.length });
+  assert.deepEqual(verifyVersion({ root, versionId: extractId, digest, byteLength: bytes.length }),
+    { status: "verified", versionId: extractId, digestProfile: "sha256-raw-v1", digest, byteLength: bytes.length });
+  writer.exec("DROP TRIGGER prepared_fail_publish");
   assert.equal(commitExactReference({ db: writer, scope: inventory.scope, opId: inventory.opId,
     inventoryFingerprint: ih, finalFingerprint: fh, expectedRevision: 1, resolveAuthority: allow }).status, "committed");
   assert.deepEqual(observer.prepare("SELECT state,revision FROM sealed_catalog_ops_v1 WHERE scope=? AND op_id=?")
