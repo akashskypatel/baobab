@@ -284,6 +284,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
       while (isCurrentAttempt() && !stopAfterStream) {
         let receiving = true;
         let replayAccepted = false;
+        let replayAcceptedAt: number | null = null;
         const onEvent = (event: PiSessionStreamEvent) => {
           if (!receiving || !isCurrentAttempt()) return;
           const current = usePiSessionStore.getState();
@@ -314,6 +315,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
           }
           if (!isCurrentAttempt()) return;
           replayAccepted = true;
+          if (replayAcceptedAt === null) replayAcceptedAt = performance.now();
           setConnection('connected', replay.state === 'sync_limited' ? 'This active branch exceeds the sync limit.' : null, pairingId);
         };
 
@@ -331,6 +333,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
         } finally {
           receiving = false;
         }
+        if (replayAcceptedAt !== null && performance.now() - replayAcceptedAt >= 30_000) retryDelay = 1_000;
         try {
           await wait(retryDelay, controller.signal);
         } catch {

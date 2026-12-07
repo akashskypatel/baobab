@@ -38,10 +38,12 @@ const { usePiSessionStore, sessionRevisionFromState } = storeExports;
 assert.equal(typeof sessionRevisionFromState, 'function', 'session revision producer export');
 const state = usePiSessionStore.getState;
 const effectSource = transpile(`${snapshotComparator.getText(panel)}\nfunction invokeReplay() { return (${replayEffect.getText(panel)})(); }`);
-const startReplay = compileFunction(`${effectSource}\nreturn invokeReplay();`, [
+let monotonicNow = 0;
+const invokeReplay = compileFunction(`${effectSource}\nreturn invokeReplay();`, [
   'capability', 'pairingId', 'usePiSessionStore', 'streamAttempt', 'streamController', 'mounted',
-  'setConnection', 'setSnapshot', 'clearPairing', 'readPiSessionStream', 'PiSessionApiError', 'wait', 'setCandidateError',
+  'setConnection', 'setSnapshot', 'clearPairing', 'readPiSessionStream', 'PiSessionApiError', 'wait', 'setCandidateError', 'performance',
 ]);
+const startReplay = (...args) => invokeReplay(...args, { now: () => monotonicNow });
 
 class SyntheticApiError extends Error {
   constructor(statusCode) {
@@ -249,6 +251,58 @@ try {
   passed.push('retry_backoff_caps_and_abort_stops_next_attempt');
 } finally {
   stopRetry?.();
+  state().clearPairing();
+}
+// Same-effect retry timing: only a current accepted replay starts the stability window.
+const stabilityPair = { ...claim, pairingId: 'stable-pair', capability: 'stable-fixture' };
+const stabilitySnapshot = { ...snapshot, pairingId: stabilityPair.pairingId };
+const stabilityStreams = [];
+const stabilityDelays = [];
+let releaseStabilityWait;
+let stopStability;
+try {
+  state().setPairing(stabilityPair);
+  stopStability = startReplay(
+    state().capability, state().pairingId, usePiSessionStore, { current: 0 }, { current: null }, { current: true },
+    state().setConnection, state().setSnapshot, state().clearPairing,
+    (_capability, signal, deliver) => new Promise((resolve) => {
+      signal.addEventListener('abort', resolve, { once: true });
+      stabilityStreams.push({ deliver, resolve });
+    }),
+    SyntheticApiError, (delay, signal) => new Promise((resolve, reject) => {
+      stabilityDelays.push(delay);
+      const abort = () => reject(signal.reason ?? new Error('aborted'));
+      signal.addEventListener('abort', abort, { once: true });
+      releaseStabilityWait = () => { signal.removeEventListener('abort', abort); resolve(); };
+    }), () => {},
+  );
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  stabilityStreams[0].resolve(); await flush();
+  assert.deepEqual(stabilityDelays, [1_000], 'initial no-frame attempt backs off');
+  releaseStabilityWait(); await flush();
+  stabilityStreams[1].deliver({ type: 'snapshot', snapshot: { ...stabilitySnapshot, pairEpoch: 'wrong' } });
+  monotonicNow += 30_000;
+  stabilityStreams[1].resolve(); await flush();
+  assert.equal(stabilityDelays.at(-1), 2_000, 'rejected frame cannot reset accumulated backoff');
+  releaseStabilityWait(); await flush();
+  stabilityStreams[2].deliver({ type: 'snapshot', snapshot: stabilitySnapshot });
+  monotonicNow += 29_999;
+  stabilityStreams[2].resolve(); await flush();
+  assert.equal(stabilityDelays.at(-1), 4_000, '29,999ms retains exponential backoff');
+  releaseStabilityWait(); await flush();
+  stabilityStreams[3].deliver({ type: 'snapshot', snapshot: stabilitySnapshot });
+  monotonicNow += 29_999;
+  stabilityStreams[3].deliver({ type: 'snapshot', snapshot: stabilitySnapshot });
+  monotonicNow += 1;
+  stabilityStreams[3].resolve(); await flush();
+  assert.equal(stabilityDelays.at(-1), 1_000, '30,000ms from first accepted replay resets retry delay');
+  releaseStabilityWait(); await flush();
+  stabilityStreams[4].deliver({ type: 'snapshot', snapshot: stabilitySnapshot });
+  stabilityStreams[4].resolve(); await flush();
+  assert.equal(stabilityDelays.at(-1), 2_000, 'repeated flap grows after reset');
+  passed.push('stable_replay_resets_backoff_at_monotonic_boundary');
+} finally {
+  stopStability?.();
   state().clearPairing();
 }
 console.log(JSON.stringify({ passed, streams: streams.length, retryStreams: retryStarted }));
