@@ -8,6 +8,8 @@ import { projectFeedbackHistory, type FeedbackIdentity } from "../src/feedback/f
 
 const directory = mkdtempSync(join(tmpdir(), "feedback-revisions-"));
 let db: Database.Database | undefined;
+let other: Database.Database | undefined;
+let observer: Database.Database | undefined;
 try {
   const path = join(directory, "fixture.sqlite");
   const open = () => {
@@ -57,5 +59,36 @@ try {
     superseded: [{ ...identity, revisionId: first.revisionId, previousRevision: null,
       author: "author-a", signal: "correction", consent: "granted" }],
   });
+  // A held writer causes real BUSY; the following winner/stale attempts are sequential.
+  other = open(); observer = open();
+  const beforeRows = observer.prepare("SELECT * FROM feedback_revisions_v1 ORDER BY revision_id").all();
+  const beforeHead = observer.prepare("SELECT * FROM feedback_series_v1").all();
+  other.exec("BEGIN IMMEDIATE");
+  assert.equal(other.inTransaction, true, "second connection holds the write reservation");
+  const competing = { ...intent, operationId: "busy-op", expectedHead: second.revisionId, signal: "third" };
+  assert.deepEqual(appendFeedback({ db, intent: competing, resolveAuthority: allow }), { status: "busy" });
+  assert.deepEqual(observer.prepare("SELECT * FROM feedback_revisions_v1 ORDER BY revision_id").all(), beforeRows);
+  assert.deepEqual(observer.prepare("SELECT * FROM feedback_series_v1").all(), beforeHead);
+  other.exec("ROLLBACK");
+  const third = appendFeedback({ db, intent: { ...competing, operationId: "winner-op" }, resolveAuthority: allow });
+  assert.equal(third.status, "committed");
+  if (third.status !== "committed") throw new Error("unreachable");
+  assert.deepEqual(appendFeedback({ db: other, intent: { ...competing, operationId: "stale-other" }, resolveAuthority: allow }),
+    { status: "conflict" });
+  assert.deepEqual(observer.prepare("SELECT COUNT(*) AS n FROM feedback_revisions_v1").get(), { n: 3 });
+  const independent = readFeedbackSnapshot({ db: observer, identity, expectedHead: third.revisionId, resolveObservation: () => "allow" });
+  assert.equal(independent.status, "ready");
+  if (independent.status !== "ready") throw new Error("unreachable");
+  assert.deepEqual(projectFeedbackHistory({ identity, expectedHead: third.revisionId, revisions: independent.snapshot, conflict: "clear" }), {
+    status: "ready", current: { ...identity, revisionId: third.revisionId, previousRevision: second.revisionId,
+      author: "author-a", signal: "third", consent: "granted" },
+    superseded: [
+      { ...identity, revisionId: first.revisionId, previousRevision: null, author: "author-a", signal: "correction", consent: "granted" },
+      { ...identity, revisionId: second.revisionId, previousRevision: first.revisionId, author: "author-a", signal: "preference", consent: "revoked" },
+    ],
+  });
   console.log("PASS FeedbackRevisionStoreCheck");
-} finally { db?.close(); rmSync(directory, { recursive: true, force: true }); }
+} finally {
+  if (other?.inTransaction) other.exec("ROLLBACK");
+  observer?.close(); other?.close(); db?.close(); rmSync(directory, { recursive: true, force: true });
+}
