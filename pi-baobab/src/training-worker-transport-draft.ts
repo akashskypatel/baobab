@@ -56,6 +56,7 @@ export class TrainingWorkerDraftSession {
       return true;
     }
     if (kind === 'status') return this.lifecycle === 'running' || this.lifecycle === 'cancelling';
+    if (kind !== 'cancel') return false;
     if (this.lifecycle === 'cancelling') return false; // idempotent: caller must not resend
     if (this.lifecycle !== 'running') return false; // only cancel after started acknowledgement
     this.cancelSent = true;
