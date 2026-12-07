@@ -677,7 +677,7 @@ export function PiSessionPanel({ onClose }: PiSessionPanelProps) {
         {branch.state === 'pending' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Checking the configured local model and context limit.</p>}
         {branch.state === 'streaming' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Candidate text is streaming.</p>}
         {branch.state === 'completed' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">Branch complete. Review the model output before use.</p>}
-        {branch.state === 'cancelled' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">{branch.errorCode === 'set_timeout' ? 'The set deadline expired; this branch did not start or continue.' : 'Branch stopped. Partial text remains in memory until the set is cleared.'}</p>}
+        {branch.state === 'cancelled' && <p className="mt-2 text-[10px] text-[var(--color-text-muted)]">{branch.errorCode === 'set_timeout' ? 'The set deadline expired; this branch did not start or continue.' : !set.outputExpired && branch.text ? 'Branch stopped. Partial text remains in memory until the set is cleared.' : 'Branch stopped.'}</p>}
         {branch.state === 'error' && <p role="alert" className="mt-2 text-[10px] text-[var(--color-warning)]">{candidateErrorText(branch.errorCode)}</p>}
         {branch.state === 'completed' && !set.outputExpired && (
           <div className="mt-2 flex flex-wrap items-center gap-2">

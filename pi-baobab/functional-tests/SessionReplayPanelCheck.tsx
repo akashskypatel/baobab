@@ -4,7 +4,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' = 'replay') {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' = 'replay') {
   setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
@@ -247,7 +247,24 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       passed.push('newer_idle_clears_warning');
     }
 
-    if (mode === 'revoke') {
+    if (mode === 'cancelled-copy') {
+      setPhase('cancelled_copy');
+      const partialCopy = 'Branch stopped. Partial text remains in memory until the set is cleared.';
+      const first = { ...candidate, snapshotSequence: idle.sequence };
+      await sendAndDrain(0, 'candidate', first);
+      await sendAndDrain(0, 'candidate', { ...first, branchSequence: 1, state: 'cancelled', setState: 'stopped', errorCode: 'user_cancelled' });
+      await waitFor('cancelled_empty_missing', () => state().candidateSet?.branches[0]?.state === 'cancelled' && host.textContent?.includes('Branch stopped.') === true);
+      if (host.textContent?.includes(partialCopy) || state().candidateSet?.branches[0]?.text !== '') throw new Error('cancelled_empty_claims_text');
+      const second = { ...first, setId: 'fixture-cancelled-second', setGeneration: 2, branchId: 'fixture-cancelled-second-branch' };
+      await sendAndDrain(0, 'candidate', second);
+      await sendAndDrain(0, 'candidate', { ...second, branchSequence: 1, state: 'streaming', delta: 'synthetic retained partial' });
+      await sendAndDrain(0, 'candidate', { ...second, branchSequence: 2, state: 'cancelled', setState: 'stopped', errorCode: 'user_cancelled' });
+      await waitFor('cancelled_partial_missing', () => state().candidateSet?.branches[0]?.state === 'cancelled' && host.textContent?.includes(partialCopy) === true && host.textContent?.includes('synthetic retained partial') === true);
+      await sendAndDrain(0, 'candidate', { ...second, branchSequence: 2, state: 'cancelled', setState: 'stopped', errorCode: 'user_cancelled', outputExpired: true, replay: true, text: '' });
+      await waitFor('cancelled_expiry_missing', () => state().candidateSet?.outputExpired === true && state().candidateSet?.branches[0]?.state === 'cancelled' && host.textContent?.includes('Candidate text expired.') === true && host.textContent?.includes('Branch stopped.') === true);
+      if (state().candidateSet?.branches[0]?.text !== '' || host.textContent?.includes(partialCopy) || host.textContent?.includes('synthetic retained partial')) throw new Error('cancelled_expiry_retains_text_claim');
+      passed.push('cancelled_empty_partial_and_expired_copy');
+    } else if (mode === 'revoke') {
       setPhase('revoke_current');
       const warning = 'Baobab could not confirm revocation. The Pi lease will expire if it cannot renew.';
       const button = (label: string) => Array.from(host.querySelectorAll('button')).find((item) => item.textContent?.trim() === label);
@@ -430,8 +447,8 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     }
   }
 
-  if (streams.length !== (mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
-      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
+  if (streams.length !== (mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
+      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
       revokeRequests !== (mode === 'revoke' ? 3 : 1) ||
       (mode === 'revoke' && (activePairingCancels !== 1 || teardownPairingCancels !== 1)) || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
