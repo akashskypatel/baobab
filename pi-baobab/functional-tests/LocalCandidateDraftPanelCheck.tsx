@@ -79,6 +79,23 @@ export async function runLocalCandidateDraftPanelCheck() {
     const textarea = host.querySelector('textarea');
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     if (!textarea || !setter) throw new Error('draft_editor_missing');
+    await waitFor('draft_unchanged_control_missing', () => textarea.value === original && button('Keep in panel')?.disabled === true &&
+      host.textContent?.includes('No changes to keep. The original remains unchanged.') === true);
+    setter.call(textarea, ' \t\n');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await waitFor('draft_blank_control_missing', () => textarea.value === ' \t\n' && button('Keep in panel')?.disabled === true &&
+      host.textContent?.includes('A blank draft cannot be kept. Add non-whitespace text or discard it.') === true);
+    const exactBytes = 'é'.repeat(32_768);
+    if (new TextEncoder().encode(exactBytes).byteLength !== 65_536) throw new Error('draft_boundary_fixture_invalid');
+    setter.call(textarea, exactBytes);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await waitFor('draft_exact_boundary_missing', () => textarea.value === exactBytes && button('Keep in panel')?.disabled === false &&
+      host.textContent?.includes('65536 / 65,536 UTF-8 bytes.') === true);
+    setter.call(textarea, `${exactBytes}é`);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await waitFor('draft_over_limit_rejection_missing', () => textarea.value === exactBytes && button('Keep in panel')?.disabled === false &&
+      Array.from(host.querySelectorAll('[role="alert"]')).some((item) => item.textContent === 'Draft exceeds 64 KiB UTF-8. That change was rejected; the last accepted draft and original are unchanged.'));
+    if (state().candidateSet?.branches[0]?.text !== original || !host.textContent?.includes(original)) throw new Error('draft_boundary_original_changed');
     setter.call(textarea, draft);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
     await waitFor('draft_edit_missing', () => textarea.value === draft && button('Keep in panel')?.disabled === false);
