@@ -17,7 +17,7 @@ export async function runLocalCandidateDraftPanelCheck() {
     baseEntryId: 'V8', snapshotSequence: 8, branchId: 'fixture-branch', branchIndex: 0, branchCount: 1,
     branchSequence: 0, setState: 'active', state: 'pending', setStopRequested: false, outputExpired: false,
     cancelRequested: false, modelId: 'fixture-model', requestedTokensPerBranch: 1, requestedTokensTotal: 1 };
-  const original = 'synthetic original';
+  const original = '<baobab-inert-marker>synthetic original</baobab-inert-marker>';
   const draft = 'synthetic edited draft';
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let tearingDown = false;
@@ -70,6 +70,8 @@ export async function runLocalCandidateDraftPanelCheck() {
     send('candidate', { ...candidate, branchSequence: 1, state: 'streaming', delta: original });
     send('candidate', { ...candidate, branchSequence: 2, state: 'completed', setState: 'completed' });
     await waitFor('branch_missing', () => state().candidateSet?.branches[0]?.state === 'completed' && !!button('Reject Branch 1'));
+    if (!Array.from(host.querySelectorAll('div')).some((element) => element.textContent === original) ||
+        host.querySelector('baobab-inert-marker')) throw new Error('candidate_text_not_inert');
     button('Reject Branch 1')?.click();
     await waitFor('rejection_missing', () => state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) === true && !!button('Edit a copy of Branch 1'));
     button('Edit a copy of Branch 1')?.click();
