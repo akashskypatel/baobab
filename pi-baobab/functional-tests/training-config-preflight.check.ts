@@ -44,3 +44,6 @@ assert.deepEqual(validateTrainingConfigPreflight({ ...valid, randomSeed: '0' }),
 });
 // Valid integer form does not claim the trainer supports this sequence length.
 assert.deepEqual(validateTrainingConfigPreflight({ ...valid, sequenceLength: 262144 }), { status: 'shape-valid' });
+assert.deepEqual(validateTrainingConfigPreflight({ ...valid, sequenceLength: 0 }), { status: 'invalid-fields', fields: ['sequenceLength'] });
+assert.deepEqual(validateTrainingConfigPreflight({ ...valid, sequenceLength: Number.MAX_SAFE_INTEGER }), { status: 'shape-valid' });
+assert.deepEqual(validateTrainingConfigPreflight({ ...valid, sequenceLength: Number.MAX_SAFE_INTEGER + 1 }), { status: 'invalid-fields', fields: ['sequenceLength'] });
