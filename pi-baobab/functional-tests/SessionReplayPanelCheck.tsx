@@ -4,7 +4,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' = 'replay') {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' | 'manual-reconnect' = 'replay') {
   setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
@@ -13,6 +13,11 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
 
   const deadline = performance.now() + 20_000;
   const originalFetch = window.fetch;
+  const originalSetTimeout = window.setTimeout;
+  const originalClearTimeout = window.clearTimeout;
+  let retryTimer: { callback: () => void; cancelled: boolean } | undefined;
+  let retryTimerCaptured = false;
+  let retryTimerArmed = false;
   const originalSetInterval = window.setInterval;
   const originalClearInterval = window.clearInterval;
   let leaseTick: (() => void) | undefined;
@@ -193,6 +198,20 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
 
   try {
     window.fetch = guard;
+    if (mode === 'manual-reconnect') {
+      window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (retryTimerArmed && !retryTimerCaptured && timeout === 1_000 && typeof handler === 'function') {
+          retryTimerCaptured = true;
+          retryTimer = { callback: () => handler(...args), cancelled: false };
+          return -12346;
+        }
+        return originalSetTimeout(handler, timeout, ...args);
+      }) as typeof window.setTimeout;
+      window.clearTimeout = ((id?: number) => {
+        if (id === -12346 && retryTimer) { retryTimer.cancelled = true; return; }
+        originalClearTimeout(id);
+      }) as typeof window.clearTimeout;
+    }
     if (mode === 'lease') {
       window.setInterval = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
         if (timeout === 30_000 && typeof handler === 'function') { leaseTick = () => handler(...args); return -12345; }
@@ -247,7 +266,28 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       passed.push('newer_idle_clears_warning');
     }
 
-    if (mode === 'cancelled-copy') {
+    if (mode === 'manual-reconnect') {
+      setPhase('manual_reconnect');
+      const initialSignal = streams[0].signal;
+      retryTimerArmed = true;
+      streams[0].controller.close();
+      await waitFor('manual_wait_missing', () => state().connection === 'disconnected' && !!retryTimer);
+      const pending = retryTimer;
+      if (!pending || pending.cancelled || !initialSignal || initialSignal.aborted) throw new Error('manual_wait_invalid');
+      const button = Array.from(host.querySelectorAll('button')).find((item) => item.textContent?.trim() === 'Reconnect now');
+      if (!button) throw new Error('manual_button_missing');
+      button.click();
+      await waitFor('manual_new_stream_missing', () => pending.cancelled && initialSignal.aborted && streams.length === 2);
+      if (!streams[1].signal || streams[1].signal === initialSignal || streams[1].signal.aborted) throw new Error('manual_new_signal_invalid');
+      await sendAndDrain(1, 'snapshot', idle);
+      await waitFor('manual_replay_missing', () => state().connection === 'connected' && state().snapshot === cachedIdle && host.textContent?.includes('synthetic eight') === true);
+      // Advance the held deadline: a cancelled timer must not invoke its callback.
+      if (!pending.cancelled) pending.callback();
+      await new Promise<void>((done) => originalSetTimeout(done, 0));
+      await observeCommit();
+      if (streams.length !== 2 || state().connection !== 'connected' || state().snapshot !== cachedIdle) throw new Error('manual_retired_wait_restarted');
+      passed.push('manual_reconnect_interrupts_pending_retry');
+    } else if (mode === 'cancelled-copy') {
       setPhase('cancelled_copy');
       const partialCopy = 'Branch stopped. Partial text remains in memory until the set is cleared.';
       const first = { ...candidate, snapshotSequence: idle.sequence };
@@ -441,19 +481,21 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
         host.remove();
       } finally {
         window.fetch = originalFetch;
+        window.setTimeout = originalSetTimeout;
+        window.clearTimeout = originalClearTimeout;
         window.setInterval = originalSetInterval;
         window.clearInterval = originalClearInterval;
       }
     }
   }
 
-  if (streams.length !== (mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
-      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
+  if (streams.length !== (mode === 'manual-reconnect' ? 2 : mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
+      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'manual-reconnect' || mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
       revokeRequests !== (mode === 'revoke' ? 3 : 1) ||
       (mode === 'revoke' && (activePairingCancels !== 1 || teardownPairingCancels !== 1)) || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
   }
-  if (window.fetch !== originalFetch || window.setInterval !== originalSetInterval || window.clearInterval !== originalClearInterval || host.isConnected || state().capability || state().snapshot ||
+  if (window.fetch !== originalFetch || window.setTimeout !== originalSetTimeout || window.clearTimeout !== originalClearTimeout || window.setInterval !== originalSetInterval || window.clearInterval !== originalClearInterval || host.isConnected || state().capability || state().snapshot ||
       state().candidateSet || state().connection !== 'unpaired') throw new Error('fixture_teardown_not_restored');
   return { passed, streamRequests: streams.length, heartbeatRequests, cancelRequests, revokeRequests, unexpectedRequests, teardownRestored: true };
 }
