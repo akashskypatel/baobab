@@ -20,6 +20,8 @@ Bind capability evidence to the actual server instance and loaded model, tokeniz
 
 A training worker needs bounded requests, results, errors, and cancellation, with exact attempt identity throughout. The JSON Lines worker protocol remains a proposal. For a first local attempt, one admission transaction is preferred only when current authorization, job revision and grant writers can share a verified transaction. Otherwise define fenced recovery before implementation. Launch and stop remain separate effects. Uncertain commits or dispatches must prevent blind replay.
 
+The TypeScript parent harness sends unversioned, fixture-specific commands to a JavaScript fake worker. The fake emits proposed versioned responses validated by the TypeScript decoder. This does not establish a TypeScript–Python wire contract or a production supervisor. A cancellation acknowledgement or direct-child exit does not prove the old attempt process tree stopped.
+
 A host supervisor should track owned process identity and descendants. Account for platform isolation, read-only custody, timeouts and stop evidence. Historical import checks cannot establish training or egress qualification.
 
 ## Adapter selection and evaluation
