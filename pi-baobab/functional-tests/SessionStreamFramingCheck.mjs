@@ -65,6 +65,22 @@ try {
   const candidateEvents = [];
   await exports.readPiSessionStream('fixture', new AbortController().signal, (event) => candidateEvents.push(event));
   assert.deepEqual(candidateEvents, [pending, streaming, terminal]);
+  const distinctReasons = { ...terminal, errorCode: 'user_cancelled', state: 'cancelled', setErrorCode: 'set_timeout' };
+  globalThis.fetch = async () => new Response(candidateFrame(distinctReasons));
+  const distinctEvents = [];
+  await exports.readPiSessionStream('fixture', new AbortController().signal, (event) => distinctEvents.push(event));
+  assert.deepEqual(distinctEvents, [distinctReasons]);
+  assert.equal(Object.hasOwn(candidateEvents[2], 'setErrorCode'), false, 'legacy omission preserved');
+  for (const invalid of [
+    { ...terminal, setErrorCode: null },
+    { ...terminal, setErrorCode: 'unknown_reason' },
+    { ...terminal, unrelatedKey: 'invalid' },
+  ]) {
+    globalThis.fetch = async () => new Response(candidateFrame(invalid));
+    const rejectedEvents = [];
+    await assert.rejects(exports.readPiSessionStream('fixture', new AbortController().signal, (event) => rejectedEvents.push(event)), /Pi candidate event is invalid/);
+    assert.deepEqual(rejectedEvents, []);
+  }
   process.stdout.write('PASS valid coalesced and split SSE frames\n');
 } finally {
   globalThis.fetch = originalFetch;

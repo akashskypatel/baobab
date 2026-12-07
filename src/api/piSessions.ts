@@ -218,7 +218,7 @@ function parseCandidateEvent(value: unknown): PiCandidateSetEvent {
   const allowedKeys = ['type', 'pairingId', 'bridgeId', 'sessionId', 'pairEpoch', 'setId', 'setGeneration',
     'baseEntryId', 'snapshotSequence', 'branchId', 'branchIndex', 'branchCount', 'branchSequence',
     'setState', 'state', 'setStopRequested', 'outputExpired', 'cancelRequested', 'modelId', 'requestedTokensPerBranch',
-    'requestedTokensTotal', 'delta', 'text', 'errorCode', 'replay'];
+    'requestedTokensTotal', 'delta', 'text', 'errorCode', 'setErrorCode', 'replay'];
   if (event.type !== 'candidate' || typeof event.pairingId !== 'string' ||
       typeof event.bridgeId !== 'string' || typeof event.sessionId !== 'string' ||
       typeof event.pairEpoch !== 'string' || typeof event.setId !== 'string' ||
@@ -244,6 +244,7 @@ function parseCandidateEvent(value: unknown): PiCandidateSetEvent {
       (event.replay !== undefined && typeof event.replay !== 'boolean') ||
       Object.keys(value).some((key) => !allowedKeys.includes(key)) ||
       (event.errorCode !== undefined && !CANDIDATE_ERROR_CODES.has(event.errorCode)) ||
+      (event.setErrorCode !== undefined && !CANDIDATE_ERROR_CODES.has(event.setErrorCode)) ||
       (event.replay ? (typeof event.text !== 'string' || event.delta !== undefined) : event.text !== undefined) ||
       (event.state !== 'streaming' && event.delta !== undefined) ||
       (event.state === 'queued' && (event.branchSequence !== 0 || event.delta !== undefined || event.errorCode !== undefined)) ||

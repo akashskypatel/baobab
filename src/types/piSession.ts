@@ -85,6 +85,7 @@ export interface PiCandidateSetEvent {
   delta?: string;
   text?: string;
   errorCode?: PiCandidateErrorCode;
+  setErrorCode?: PiCandidateErrorCode;
   replay?: boolean;
 }
 
