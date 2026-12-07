@@ -1041,7 +1041,8 @@ export async function piSessionRoutes(
     const branch = set.branches.find((item) => item.branchId === body.branchId);
     if (!branch || branch.branchIndex !== body.branchIndex) return reply.code(409).send({ error: 'candidate_branch_not_found' });
     if (isTerminalCandidate(branch)) {
-      if (branch.state === state && branch.sequence === body.branchSequence) return reply.code(204).send();
+      if (branch.state === state && branch.sequence === body.branchSequence &&
+          (state !== 'error' || branch.errorCode === body.errorCode)) return reply.code(204).send();
       return reply.code(409).send({ error: 'candidate_branch_is_terminal' });
     }
     if (branch.startedAt !== null && Date.now() - branch.startedAt >= MAX_CANDIDATE_BRANCH_DURATION_MS) {

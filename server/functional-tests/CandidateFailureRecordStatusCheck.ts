@@ -95,12 +95,17 @@ async function run(): Promise<void> {
     const failed = event(setId, 1, branchId, "error", 2, [branchId, queuedId]);
     assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge, payload: failed })).statusCode, 204);
     assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge, payload: failed })).statusCode, 204);
+    // A conflicting error class at the same terminal sequence is not an identical replay.
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge, payload: { ...failed, errorCode: "branch_timeout" } })).statusCode, 409);
+    const { errorCode: _omittedErrorCode, ...omittedCode } = failed;
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge, payload: omittedCode })).statusCode, 400);
 
     const firstResponse = await status();
     assert.equal(firstResponse.statusCode, 200);
     const first = firstResponse.json();
     const failedBranch = first.branches.find((branch: { branchId: string }) => branch.branchId === branchId);
     assert.equal(failedBranch.state, "error");
+    assert.equal(failedBranch.byteLength, Buffer.byteLength(sentinel));
     assert.deepEqual(failedBranch.failureRecord, {
       operationId: createHash("sha256").update(`baobab.failure-record.v1:${pairEpoch}:1:${branchId}`).digest("hex"),
       attempt: 1, class: "provider_error", retryable: false, partialRef: null,
