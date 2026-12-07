@@ -31,6 +31,28 @@ try {
  check(reconcileOperation({...observe,receiptId:'wrong',resolveObservation:request => request.successorRef === inventory.successorRef && request.receiptId === inventory.receiptId ? 'allow' : 'deny'}),{status:'denied'});
  check(reconcileOperation({...observe,scope:'empty',resolveSettlement:()=>undefined as unknown as boolean}),{status:'unresolved'});
  check(beginIntent({db:a,inventory,resolveAuthority:allow}).status,'committed');
+ // Distinct operation keys cannot reuse a scoped successor or receipt identity.
+ const collisionSnapshot = () => ({
+   ops: b!.prepare('SELECT * FROM sealed_catalog_ops_v1 ORDER BY scope,op_id').all(),
+   pins: b!.prepare('SELECT * FROM sealed_catalog_pins_v1 ORDER BY scope,op_id,role').all(),
+   receipts: b!.prepare('SELECT * FROM sealed_catalog_receipts_v1 ORDER BY scope,op_id').all(),
+   audit: b!.prepare('SELECT * FROM sealed_catalog_audit_v1 ORDER BY scope,op_id,phase').all(),
+ });
+ const beforeCollisions = collisionSnapshot();
+ const collisions: Inventory[] = [
+   { ...inventory, opId: 'op-successor-collision', receiptId: 'receipt-unique' },
+   { ...inventory, opId: 'op-receipt-collision', successorRef: 'ref-unique' },
+ ];
+ for (const candidate of collisions) {
+   check(beginIntent({ db: a, inventory: candidate, resolveAuthority: allow }), { status: 'rolled-back' });
+   check(collisionSnapshot(), beforeCollisions);
+   check(reconcileOperation({ db: b, scope: candidate.scope, opId: candidate.opId,
+     expectedInventoryFingerprint: inventoryFingerprintV1(candidate), successorRef: candidate.successorRef,
+     receiptId: candidate.receiptId, resolveSettlement: () => true, resolveObservation: () => 'allow' }),
+     { status: 'unresolved' });
+   check(collisionSnapshot(), beforeCollisions);
+ }
+
  check(beginIntent({db:a,inventory,resolveAuthority:allow}).status,'conflict');
  check(beginIntent({db:a,inventory:{...inventory,successorRef:'ref-changed'},resolveAuthority:allow}).status,'conflict');
  check(beginIntent({db:a,inventory:{...inventory,receiptId:'receipt-changed'},resolveAuthority:allow}).status,'conflict');
