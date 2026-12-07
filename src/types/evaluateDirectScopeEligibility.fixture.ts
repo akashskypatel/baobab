@@ -8,6 +8,7 @@ const catalog: ScopeCatalogSnapshot = { revision: 'catalog-r1', scopes: [
   { scopeId: 'parent', parentIds: [] },
   { scopeId: 'child', parentIds: ['parent'] },
   { scopeId: 'sibling', parentIds: ['parent'] },
+  { scopeId: 'unrelated', parentIds: [] },
 ] };
 const discoveryDecision: ScopeDiscoveryDecision = {
   principalId: principal.principalId,
@@ -37,6 +38,15 @@ if (selected.status !== 'resolved' || selected.binding.resolution !== 'selected'
     selected.binding.parentIds?.join(',') !== 'parent') throw new Error('direct grant composition selected incorrectly');
 if (result.eligibility.eligibleIds.includes('parent') || result.eligibility.eligibleIds.includes('sibling')) {
   throw new Error('derived parent or sibling entered eligibility');
+}
+
+for (const scopeId of ['parent', 'unrelated'] as const) {
+  const direct = evaluateDirectScopeEligibility({ ...input, grants: { ...grants, scopeIds: [scopeId] } });
+  if (direct.status !== 'eligible' || direct.eligibility.eligibleIds.length !== 1 ||
+      direct.eligibility.eligibleIds[0] !== scopeId) throw new Error(`${scopeId}: direct grant inferred another scope`);
+  const resolved = resolveConversationScope({ resource: conversationResource, catalog, eligibility: direct.eligibility });
+  if (resolved.status !== 'resolved' || resolved.binding.resolution !== 'selected' ||
+      resolved.binding.scopeId !== scopeId) throw new Error(`${scopeId}: direct grant did not select exact scope`);
 }
 
 const empty = evaluateDirectScopeEligibility({ ...input, grants: { ...grants, scopeIds: [] } });
@@ -69,4 +79,4 @@ for (const [name, candidate, expected] of cases) {
   const actual = statusOf(candidate);
   if (actual !== expected) throw new Error(`${name}: expected ${expected}, got ${actual}`);
 }
-console.log(`${cases.length + 2} direct eligibility fixtures passed`);
+console.log(`${cases.length + 4} direct eligibility fixtures passed`);
