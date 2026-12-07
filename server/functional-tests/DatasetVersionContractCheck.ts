@@ -110,6 +110,15 @@ reject({ ...base, trainingProvenanceGroupIds: ["group-record-eval"] }, "training
 reject({ ...base, members: [member({ recordId: "record-r", recordRevision: "r1", split: "train", rights: {
   recordId: "some-other-record", recordRevision: "r1", purposes: ["training"],
 } })] }, "rights-subject-mismatch");
+const exactRightsMember = member({ recordId: "record-exact", recordRevision: "r2", split: "train", rights: {
+  recordId: "record-exact", recordRevision: "r2", purposes: ["training"],
+} });
+const exactRightsInput = { ...base, members: [exactRightsMember] };
+equal(projectDatasetRelease(exactRightsInput).status, "ready", "exact record revision rights accepted");
+const staleRights = projectDatasetRelease({ ...exactRightsInput, members: [{ ...exactRightsMember,
+  rights: { ...exactRightsMember.rights, recordRevision: "r1" },
+}] });
+equal(staleRights, { status: "rejected", reason: "rights-subject-mismatch" }, "stale rights revision rejects without descriptor");
 reject({ ...base, members: [member({ recordId: "record-scope", recordRevision: "r-s", split: "train", scope: "scope-other" })] },
   "invalid-member");
 reject({ ...base, members: [
