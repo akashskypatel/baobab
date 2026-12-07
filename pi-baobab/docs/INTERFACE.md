@@ -159,7 +159,7 @@ Revocation, disable, a Pi session or source-branch change, and a normal Pi turn 
 
 ### Identity, replay, and limits
 
-A set is bound to the exact pair, bridge, session, epoch, base entry, and snapshot sequence. It also has a random setId and a pair-scoped increasing setGeneration. Each branch has a distinct branchId and its own branchSequence. Branch 2 events do not advance or retire Branch 1. Pi merges status and POST acknowledgments by branch sequence; counters only advance, and old responses cannot clear a cancellation or terminal state. The store rejects events whose set or source identity is retired, rejects duplicate or older branch sequences, and never restores a terminal branch from a delayed event. A higher set generation retires the prior set; generation gaps are valid.
+A set is bound to the exact pair, bridge, session, epoch, base entry, and snapshot sequence. It also has a random setId and a pair-scoped increasing setGeneration. Each branch has a distinct branchId and its own branchSequence. Branch 2 events do not advance or retire Branch 1. Pi merges status and POST acknowledgments by branch sequence; counters only advance, and old responses cannot clear a cancellation or terminal state. The store rejects events whose set or source identity is retired and events with older branch sequences. A same-sequence event can be accepted only as a replay with the same branch state and remains subject to the other store guards. The store never restores a terminal branch from a delayed event. A higher set generation retires the prior set; generation gaps are valid.
 
 | Limit | Per branch | Per set |
 |---|---:|---:|
