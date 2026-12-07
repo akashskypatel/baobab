@@ -18,4 +18,8 @@ const checkpoint: CheckpointBinding = {
 assert.equal(checkpointMatches(checkpoint, { ...checkpoint }), true);
 assert.equal(checkpointMatches(checkpoint, { ...checkpoint, datasetVersion: 'dataset-v2' }), false);
 assert.equal(checkpointMatches(checkpoint, { ...checkpoint, parentAdapter: 'adapter-r2' }), false);
+assert.equal(checkpointMatches(checkpoint, { ...checkpoint, scope: 'scope-b' }), false);
+assert.equal(checkpointMatches(checkpoint, { ...checkpoint, baseDigest: 'other-base' }), false);
+assert.equal(checkpointMatches(checkpoint, { ...checkpoint, method: 'other-method' }), false);
+assert.equal(checkpointMatches(checkpoint, { ...checkpoint, configurationDigest: 'other-config' }), false);
 // Matching metadata is necessary only; config digest does not itself prove tokenizer/trainer compatibility.
