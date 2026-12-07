@@ -205,14 +205,14 @@ export function formatCandidateCapabilityReport(pair: Pick<PairSession,
     target.sessionId === pair.sessionId && target.pairEpoch === pair.pairEpoch &&
     target.adapterInterfaceRevision === CANDIDATE_ADAPTER_INTERFACE_REVISION;
   const requestTarget = targetIsCurrent && target
-    ? `${JSON.stringify(target.origin)} model ${JSON.stringify(target.modelId)} (request target only)`
-    : "UNKNOWN (no current candidate request bound)";
+    ? `${JSON.stringify(target.origin)} model ${JSON.stringify(target.modelId)} (request metadata only)`
+    : "UNKNOWN (No request target available for this pairing)";
   const adapterExposure = CANDIDATE_CAPABILITY_FACTS.map((fact) => `${fact.name}=${fact.adapterExposure}`).join("; ");
   const evidence = CANDIDATE_CAPABILITY_FACTS.map((fact) => `${fact.name}: ${fact.evidence}`).join("; ");
   const engineSupport = `UNKNOWN for all ${CANDIDATE_CAPABILITY_FACTS.length} listed capabilities`;
   return [
     `Capability report format v${CAPABILITY_REPORT_FORMAT_REVISION}; adapter interface revision v${CANDIDATE_ADAPTER_INTERFACE_REVISION}; adapter source revision NOT EMBEDDED.`,
-    `Configured origin/model: ${requestTarget}. Actual endpoint/server/model identity: UNKNOWN; engine support is UNKNOWN without identity-bound evidence.`,
+    `Last requested origin/model: ${requestTarget}. Actual endpoint/server/model identity: UNKNOWN; engine support is UNKNOWN without identity-bound evidence.`,
     `Adapter exposure: ${adapterExposure}.`,
     `Engine support: ${engineSupport}.`,
     `Evidence scope: current candidate-adapter source only. ${evidence}.`,

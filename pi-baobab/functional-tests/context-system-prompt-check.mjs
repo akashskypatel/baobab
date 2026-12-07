@@ -633,7 +633,7 @@ try {
       await command("status", ctx);
       eq(notifications.length, boundNotices + 1, "target_bound_one_status");
       eq(notificationLevels.at(-1), "info");
-      includes(notifications.at(-1), 'Configured origin/model: "http://127.0.0.1:9931" model "target-reset-model" (request target only)');
+      includes(notifications.at(-1), 'Last requested origin/model: "http://127.0.0.1:9931" model "target-reset-model" (request metadata only)');
       includes(notifications.at(-1), "Actual endpoint/server/model identity: UNKNOWN");
       includes(notifications.at(-1), "Engine support: UNKNOWN for all 11 listed capabilities.");
       eq(fetchCalls.length, targetBefore.requests, "target_bound_status_no_fetch");
@@ -646,7 +646,7 @@ try {
       await command("status", ctx);
       eq(notifications.length, resetNotices + 1, "target_reset_one_status");
       eq(notificationLevels.at(-1), "info");
-      includes(notifications.at(-1), "Configured origin/model: UNKNOWN (no current candidate request bound)");
+      includes(notifications.at(-1), "Last requested origin/model: UNKNOWN (No request target available for this pairing)");
       includes(notifications.at(-1), "Actual endpoint/server/model identity: UNKNOWN");
       includes(notifications.at(-1), "Engine support: UNKNOWN for all 11 listed capabilities.");
       excludes(notifications.at(-1), "127.0.0.1:9931");
