@@ -3192,6 +3192,8 @@ Audit correlation fixture (supporting synthetic evidence only; no requirement pr
 
 Duplicate source-entry ID check (supporting synthetic registered-command evidence only; no requirement promotion): at `ca6b69a`, the context checker rejects an exact duplicate source entry ID as incomplete/invalid payload and emits no JSON. Fixture blob `971177beff85eedda3e65fad95aba07dc50cd4a6`; raw scratch SHA-256 `D91F3523DAC1BEE64F2F297396222B7FC6038803E0DF09BB3A1BE53C9FB8A365`. Terra reports receipt prefix `44bf5ad0`, 563 JSON assertions, exit 0, and empty stderr; direct exit and matching input pins were verified. This does not establish live context capture, end-to-end delivery, or FV completion.
 
+Manual reconnect expiry follow-up (supporting synthetic rendered evidence only; no requirement promotion): fixture commit `5a7c5b3` exercises an HTTP 410 during reconnect, clears synthetic store/DOM state, and starts no retry. R1 TS2367 typecheck failure (`F4604D8B…`, no build) remains distinct from R2 offline no-emit/build success (`14F28DDA…`) and R2 rendered synthetic browser PASS `89539F906F9DDAF0C730F7CD4084E2BF046E121376C6A0521CE025F4C13663FB`; the browser check used 756 CSS px and records session/process/port cleanup. This does not establish 401/403 handling, live server behavior, or full FV-003.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
