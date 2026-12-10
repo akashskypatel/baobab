@@ -154,6 +154,21 @@ withDatabase((db, reopen) => {
   const afterReopen = readScopeCatalog(reopened);
   assert.equal(afterReopen.revision, beforeReopen.revision);
   assert.deepEqual(afterReopen.scopes, beforeReopen.scopes);
+  // Synthetic eligibility composes with the exact reopened catalog; it is not a grant.
+  const reopenedEligibility = { resourceId: resource.id, revision: afterReopen.revision,
+    eligibleIds: [parentA.scopeId, child.scopeId] };
+  assert.deepEqual(resolveConversationScope({ resource, catalog: afterReopen, eligibility: reopenedEligibility }), {
+    status: "resolved", binding: { resolution: "ambiguous", scopeId: null, revision: afterReopen.revision,
+      parentIds: null, resourceId: resource.id, selectionSource: null, choices: [parentA.scopeId, child.scopeId] },
+  });
+  assert.deepEqual(resolveConversationScope({ resource, catalog: afterReopen, eligibility: reopenedEligibility,
+    submittedChoice: { scopeId: child.scopeId, revision: afterReopen.revision } }), {
+    status: "resolved", binding: { resolution: "selected", scopeId: child.scopeId, revision: afterReopen.revision,
+      parentIds: [parentA.scopeId, parentB.scopeId].sort(), resourceId: resource.id, selectionSource: "manual", choices: null },
+  });
+  assert.deepEqual(resolveConversationScope({ resource, catalog: afterReopen, eligibility: reopenedEligibility,
+    submittedChoice: { scopeId: child.scopeId, revision: beforeRename.revision } }), { status: "stale" });
+
 });
 
 withDatabase(db => {
