@@ -4,7 +4,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' | 'manual-reconnect' | 'reconnect-expired' = 'replay') {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' | 'manual-reconnect' | 'reconnect-expired' | 'completed-expiry' = 'replay') {
   setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
@@ -274,7 +274,20 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       passed.push('newer_idle_clears_warning');
     }
 
-    if (mode === 'reconnect-expired') {
+    if (mode === 'completed-expiry') {
+      setPhase('completed_expiry');
+      const branch = { ...candidate, snapshotSequence: idle.sequence };
+      const output = 'synthetic completed output';
+      const reviewCopy = 'Branch complete. Review the model output before use.';
+      await sendAndDrain(0, 'candidate', branch);
+      await sendAndDrain(0, 'candidate', { ...branch, branchSequence: 1, state: 'streaming', delta: output });
+      await sendAndDrain(0, 'candidate', { ...branch, branchSequence: 2, state: 'completed', setState: 'completed' });
+      await waitFor('completed_before_expiry_missing', () => state().candidateSet?.branches[0]?.state === 'completed' && state().candidateSet?.branches[0]?.text === output && host.textContent?.includes(output) === true && host.textContent?.includes(reviewCopy) === true);
+      await sendAndDrain(0, 'candidate', { ...branch, branchSequence: 2, state: 'completed', setState: 'completed', outputExpired: true, replay: true, text: '' });
+      await waitFor('completed_expiry_missing', () => state().candidateSet?.outputExpired === true && state().candidateSet?.branches[0]?.state === 'completed' && state().candidateSet?.branches[0]?.text === '' && host.textContent?.includes('Candidate text expired.') === true && host.textContent?.includes('Branch complete.') === true);
+      if (host.textContent?.includes(output) || host.textContent?.includes(reviewCopy)) throw new Error('completed_expiry_retains_review_claim');
+      passed.push('completed_output_expiry_updates_copy');
+    } else if (mode === 'reconnect-expired') {
       setPhase('reconnect_expired');
       await sendAndDrain(0, 'candidate', { ...candidate, snapshotSequence: idle.sequence });
       await waitFor('expired_initial_candidate_missing', () => !!state().candidateSet && state().lastReceivedAt !== null && host.textContent?.includes('Last sync:') === true && host.textContent?.includes('synthetic eight') === true && host.textContent?.includes('Branch 1') === true);
@@ -514,8 +527,8 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     }
   }
 
-  if (streams.length !== (mode === 'reconnect-expired' ? 1 : mode === 'manual-reconnect' ? 2 : mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
-      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'reconnect-expired' || mode === 'manual-reconnect' || mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
+  if (streams.length !== (mode === 'completed-expiry' ? 1 : mode === 'reconnect-expired' ? 1 : mode === 'manual-reconnect' ? 2 : mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
+      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'completed-expiry' || mode === 'reconnect-expired' || mode === 'manual-reconnect' || mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
       revokeRequests !== (mode === 'reconnect-expired' ? 0 : mode === 'revoke' ? 3 : 1) ||
       (mode === 'revoke' && (activePairingCancels !== 1 || teardownPairingCancels !== 1)) || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
