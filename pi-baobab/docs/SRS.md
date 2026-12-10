@@ -3208,6 +3208,8 @@ Dataset export receipt scope binding (supporting synthetic contract evidence onl
 
 Malformed tool effect-class fixture (supporting synthetic evidence only; no requirement promotion): at `0ceb113`, `ToolReceiptSyntheticCheck.ts` blob `dbf2a141f7a0da505825920417e4e857154a1909` changes the request's effect class from approved `state-changing` to `read-only`. It is rejected as `claim-rejected` with zero claim, consume, dispatch, and no receipt row. Receipt prefix `535d587a` reports one exit 0 and combined PASS; same-daemon cleanup was reported. No TypeScript check, real authority, external effect, power-loss behavior, or FV-012 completion is established.
 
+Completed-branch output-expiry follow-up (supporting synthetic rendered evidence only; no requirement promotion): at `7f8742c`, panel blob `15aa02883e529ac1d6b98e3cdbc6d3cdab713b0c` and fixture blob `99a0f583bbe707f128ec37b5deec5ec4657b28fa` check unexpired guidance and completed/expired output/copy/notice behavior. R1 strict typecheck failed TS2367 (`F4604D8B…`) without a build; separate R2 offline no-emit/build passed (`3182DD0C…`). Rendered synthetic browser PASS `A83B0FD40CD0E128044BD76233B1B2706CB791B1ED4C53B106C40C10AC5CDCFA` used 756 CSS px and one navigation; exact session/process/port cleanup is recorded. No live expiry or server behavior is established.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
