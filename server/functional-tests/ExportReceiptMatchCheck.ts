@@ -17,6 +17,18 @@ const identity: ExportReceiptIdentity = { scope: "scope-a", operationId: "op", i
 const receipt: ObservedExportReceipt = { ...identity, manifest, digestProfile: "sha256-raw-v1", digest: manifest.artifactDigest.slice("sha256:".length), byteLength: manifest.byteLength };
 const request = { expectedIdentity: identity, expectedManifest: manifest, observation: { status: "confirmed" as const, receipt } };
 assert.deepEqual(matchExportReceipt(request), { status: "match" });
+const releaseB: DatasetReleaseInput = { ...release, scope: "scope-b",
+  members: release.members.map(member => ({ ...member, scope: "scope-b" })) };
+const assembledB = assembleExport({ datasetId: "dataset", release: releaseB, split: "train",
+  rows: [{ recordId: "record", recordRevision: "r1", jsonObject: '{"x":1}' }] });
+if (assembledB.status !== "ready") throw new Error("scope-b fixture assembly failed");
+const identityB: ExportReceiptIdentity = { ...identity, scope: "scope-b" };
+const receiptB: ObservedExportReceipt = { ...receipt, ...identityB, manifest: assembledB.manifest,
+  digest: assembledB.manifest.artifactDigest.slice("sha256:".length), byteLength: assembledB.manifest.byteLength };
+assert.deepEqual(matchExportReceipt({ expectedIdentity: identityB, expectedManifest: assembledB.manifest,
+  observation: { status: "confirmed", receipt: receiptB } }), { status: "match" });
+assert.deepEqual(matchExportReceipt({ expectedIdentity: identity, expectedManifest: assembledB.manifest,
+  observation: { status: "confirmed", receipt: { ...receiptB, ...identity } } }), { status: "no-match" });
 for (const stale of [
   { ...manifest, splitVersion: "stale" }, { ...manifest, rendererRevision: "stale" },
   { ...manifest, members: [{ ...manifest.members[0], recordRevision: "stale" }] },
