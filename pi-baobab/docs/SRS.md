@@ -3184,6 +3184,8 @@ Bounded updates after the preceding checkpoint (supporting implementation and ve
 
 These additions do not change SRS requirement totals or statuses, parent/FV/SEC dispositions, or the OD-10 blocker for the two scoped receipt archives.
 
+Terminal zero-argument grammar check (supporting synthetic registered-command evidence only; no requirement promotion): the source and checker pins at `terminal-zero-argument-r1` tested `status`, `capture-context`, and `disable`. Extra arguments produce one warning and no fetch, snapshot, consent, projection, prompt, or provider mutation; valid mixed-case/whitespace `status` remains accepted. Result `C:/Users/Akash/.traycer/epics/0887bc7c-c427-4510-a2c6-c04aa784edb2/scratch/terminal-zero-argument-r1/run-result.json` SHA-256 `C3AD4F9244D8FE9A5823BADC4B1A62B625537FFDAA8B871055B80CB2FD7345E3` reports 560 assertions and exit 0; stdout SHA-256 `B0F6B7AC7ADABA5E2DBB86C4C66761E807C099A5D9A55A8445B6E19B132020FD`; stderr is empty. Main independently checked PID 40504 absent and the exact post-run input pins. Context-envelope was outside the changed scope. This is synthetic intercepted API evidence only; it does not verify a live route, external effects, or requirement completion.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**

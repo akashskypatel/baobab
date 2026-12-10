@@ -44,7 +44,7 @@ Set-Location $RepoRoot
 & $PiExe
 ```
 
-In Pi, run `/baobab pair` and confirm the Pi dialog. In Baobab, open **Pair Pi session** from the sidebar, enter the code, review the sharing scope, check the consent box, and select **Approve and connect**. Use `/baobab status` to inspect pairing state and `/baobab disable` to stop synchronization. Closing the panel revokes the pairing and clears its local view.
+In Pi, run `/baobab pair` and confirm the Pi dialog. In Baobab, open **Pair Pi session** from the sidebar, enter the code, review the sharing scope, check the consent box, and select **Approve and connect**. Use `/baobab status` to inspect pairing state and `/baobab disable` to stop synchronization. `/baobab status`, `/baobab capture-context`, and `/baobab disable` take no arguments; extra text produces a usage warning without performing their command-specific actions. Closing the panel revokes the pairing and clears its local view.
 
 The panel is read only. It does not control Pi reasoning or run Pi tools. Opening it does not create a Baobab conversation or send a model request. The owner must give fresh consent after a Pi session change. A server restart clears the in-memory pair state.
 

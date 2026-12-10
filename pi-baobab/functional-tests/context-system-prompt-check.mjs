@@ -446,6 +446,40 @@ try {
   await pair();
   await new Promise((resolve) => setTimeout(resolve, 0));
   await assertCancelWithoutActiveSet("cancel_paired_without_set");
+  // Reject trailing arguments before command-specific side effects on a connected synthetic pair.
+  const zeroArgBefore = { requests: fetchCalls.length, posts: snapshotPosts, confirms: captureConfirmCalls,
+    projection: projectionReads, allTools: getAllToolsReads, activeTools: getActiveToolsReads, prompt: getSystemPromptReads };
+  const priorRegister = api.registerProvider;
+  const priorUnregister = api.unregisterProvider;
+  let zeroArgProviderMutations = 0;
+  api.registerProvider = () => { zeroArgProviderMutations++; };
+  api.unregisterProvider = () => { zeroArgProviderMutations++; };
+  try {
+    for (const name of ["status", "capture-context", "disable"]) {
+      const notices = notifications.length;
+      await command(`${name} unexpected`, ctx);
+      eq(notifications.length, notices + 1, `${name}_extra_one_notice`);
+      eq(notifications.at(-1), `Usage: /baobab ${name}`, `${name}_extra_usage`);
+      eq(notificationLevels.at(-1), "warning", `${name}_extra_level`);
+      eq(fetchCalls.length, zeroArgBefore.requests, `${name}_extra_no_fetch`);
+      eq(snapshotPosts, zeroArgBefore.posts, `${name}_extra_no_snapshot`);
+      eq(captureConfirmCalls, zeroArgBefore.confirms, `${name}_extra_no_consent`);
+      eq(projectionReads, zeroArgBefore.projection, `${name}_extra_no_projection`);
+      eq(getAllToolsReads, zeroArgBefore.allTools, `${name}_extra_no_all_tools`);
+      eq(getActiveToolsReads, zeroArgBefore.activeTools, `${name}_extra_no_active_tools`);
+      eq(getSystemPromptReads, zeroArgBefore.prompt, `${name}_extra_no_prompt`);
+      eq(zeroArgProviderMutations, 0, `${name}_extra_no_provider_mutation`);
+    }
+    const statusNotices = notifications.length;
+    await command("  StAtUs   ", ctx);
+    eq(notifications.length, statusNotices + 1, "zero_arg_valid_status_notice");
+    ok(notifications.at(-1).startsWith("Baobab is connected to this Pi session."));
+    eq(notificationLevels.at(-1), "info", "zero_arg_valid_status_level");
+    eq(fetchCalls.length, zeroArgBefore.requests, "zero_arg_valid_status_no_fetch");
+  } finally {
+    if (priorRegister === undefined) delete api.registerProvider; else api.registerProvider = priorRegister;
+    if (priorUnregister === undefined) delete api.unregisterProvider; else api.unregisterProvider = priorUnregister;
+  }
   idle = false;
   const idleFalseBeforeConfirmCalls = captureConfirmCalls;
   await command("capture-context", ctx);

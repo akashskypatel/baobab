@@ -1620,6 +1620,10 @@ export default function registerBaobabExtension(pi: ExtensionAPI): void {
       const separator = trimmed.search(/\s/);
       const command = (separator < 0 ? trimmed : trimmed.slice(0, separator)).toLowerCase();
       const commandArgs = separator < 0 ? "" : trimmed.slice(separator + 1).trim();
+      if (commandArgs && (command === "status" || command === "capture-context" || command === "disable")) {
+        ctx.ui.notify(`Usage: /baobab ${command}`, "warning");
+        return;
+      }
       if (command === "pair") await pairSession(ctx);
       else if (command === "status") reportStatus(ctx);
       else if (command === "capture-context") await captureScopeProjection(pi, ctx);
