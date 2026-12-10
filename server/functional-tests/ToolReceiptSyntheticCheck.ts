@@ -57,6 +57,16 @@ try {
   let dispatches = 0;
   const spy = async () => { dispatches++; };
 
+  const wrongEffect = request("wrong-effect");
+  wrongEffect.decision.binding.effectClass = "read-only" as "state-changing";
+  let wrongEffectClaims = 0;
+  const consumesBeforeWrongEffect = consumeCalls;
+  const dispatchesBeforeWrongEffect = dispatches;
+  assert.equal(await dispatchApprovedTool(wrongEffect, { ...a, claim() { wrongEffectClaims++; return true; } }, authority, spy), "claim-rejected");
+  assert.equal(wrongEffectClaims, 0);
+  assert.equal(consumeCalls, consumesBeforeWrongEffect);
+  assert.equal(dispatches, dispatchesBeforeWrongEffect);
+  assert.equal(a.find("wrong-effect"), null);
   const winner = request("race-a", "shared-grant");
   const outcomes = await Promise.all([
     dispatchApprovedTool(winner, a, authority, spy),
