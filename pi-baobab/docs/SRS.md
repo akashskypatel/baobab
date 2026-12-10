@@ -3206,6 +3206,8 @@ Tool-receipt reopen/replay fixture (supporting synthetic evidence only; no requi
 
 Dataset export receipt scope binding (supporting synthetic contract evidence only; no requirement promotion): at `0319aa4`, `ExportReceiptMatchCheck.ts` blob `37100e9a2cc8539324b2a04402d5c3bf6a5a319e` adds a supplied-rights scope-B positive and scope-A mismatch with other identity fields held constant; producer blob `47b3be5d912bb1e7475899d9b2b261dd4bc06c45` is unchanged. Receipt `700F150C843A37531343EE83C5E4921202BCD3F6246B0B0566FD95FB5561C2B7` reports six zero-exit phases and PASS; cleanup is separately owned. Tested CRLF bytes (SHA prefix `BCF05DFD`) map to committed LF SHA-256 `6D5CEF62A41B72CBC46D1928EE1219B1F73E88BEB20DBEAE83A18311A53E2BCC`, reviewer-verified. This does not establish an authority issuer, production admission, or delivery.
 
+Malformed tool effect-class fixture (supporting synthetic evidence only; no requirement promotion): at `0ceb113`, `ToolReceiptSyntheticCheck.ts` blob `dbf2a141f7a0da505825920417e4e857154a1909` changes the request's effect class from approved `state-changing` to `read-only`. It is rejected as `claim-rejected` with zero claim, consume, dispatch, and no receipt row. Receipt prefix `535d587a` reports one exit 0 and combined PASS; same-daemon cleanup was reported. No TypeScript check, real authority, external effect, power-loss behavior, or FV-012 completion is established.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
