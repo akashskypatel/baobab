@@ -136,6 +136,14 @@ try {
     assert.equal(found?.receipt.externalEffect, "unknown");
     assert.equal(found?.consumption, consumption);
   }
+  const completedBeforeReplay = recovered.find("race-a");
+  assert.equal(completedBeforeReplay?.state, "dispatched");
+  const dispatchesBeforeReplay = dispatches;
+  const consumesBeforeReplay = consumeCalls;
+  assert.equal(await dispatchApprovedTool(winner, recovered, authority, spy), "claim-rejected");
+  assert.equal(dispatches, dispatchesBeforeReplay);
+  assert.equal(consumeCalls, consumesBeforeReplay);
+  assert.deepEqual(recovered.find("race-a"), completedBeforeReplay);
   const receiptBeforeReconcileFailure = recovered.find("marker-restart");
   assert.ok(receiptBeforeReconcileFailure);
   let failedReconcileCalls = 0;
