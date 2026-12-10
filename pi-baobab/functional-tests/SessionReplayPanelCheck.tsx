@@ -4,7 +4,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' | 'manual-reconnect' = 'replay') {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' | 'manual-reconnect' | 'reconnect-expired' = 'replay') {
   setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
@@ -18,6 +18,9 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
   let retryTimer: { callback: () => void; cancelled: boolean } | undefined;
   let retryTimerCaptured = false;
   let retryTimerArmed = false;
+  let expiryRetrySchedules = 0;
+  let expiryStreamRequests = 0;
+  const readExpiryStreamRequests = () => expiryStreamRequests;
   const originalSetInterval = window.setInterval;
   const originalClearInterval = window.clearInterval;
   let leaseTick: (() => void) | undefined;
@@ -154,6 +157,10 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
     const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
     if (url.origin === 'http://localhost:3001' && !url.search && !url.hash && !url.username && !url.password) {
+      if (!tearingDown && mode === 'reconnect-expired' && url.pathname === '/api/pi/sessions/stream' && method === 'GET') {
+        expiryStreamRequests += 1;
+        if (expiryStreamRequests > 1) return new Response(null, { status: 410 });
+      }
       if (!tearingDown && url.pathname === '/api/pi/sessions/stream' && method === 'GET' && streams.length < 4) {
         const streamIndex = streams.length;
         const body = new ReadableStream<Uint8Array>({
@@ -198,8 +205,9 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
 
   try {
     window.fetch = guard;
-    if (mode === 'manual-reconnect') {
+    if (mode === 'manual-reconnect' || mode === 'reconnect-expired') {
       window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (mode === 'reconnect-expired' && retryTimerArmed && (timeout === 1_000 || timeout === 2_000)) expiryRetrySchedules += 1;
         if (retryTimerArmed && !retryTimerCaptured && timeout === 1_000 && typeof handler === 'function') {
           retryTimerCaptured = true;
           retryTimer = { callback: () => handler(...args), cancelled: false };
@@ -266,7 +274,24 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       passed.push('newer_idle_clears_warning');
     }
 
-    if (mode === 'manual-reconnect') {
+    if (mode === 'reconnect-expired') {
+      setPhase('reconnect_expired');
+      await sendAndDrain(0, 'candidate', { ...candidate, snapshotSequence: idle.sequence });
+      await waitFor('expired_initial_candidate_missing', () => !!state().candidateSet && state().lastReceivedAt !== null && host.textContent?.includes('Last sync:') === true && host.textContent?.includes('synthetic eight') === true && host.textContent?.includes('Branch 1') === true);
+      retryTimerArmed = true;
+      streams[0].controller.close();
+      await waitFor('expired_retry_wait_missing', () => state().connection === 'disconnected' && !!retryTimer);
+      const pending = retryTimer;
+      if (!pending || pending.cancelled || expiryRetrySchedules !== 1 || readExpiryStreamRequests() !== 1) throw new Error('expired_retry_wait_invalid');
+      pending.callback();
+      await waitFor('expired_setup_missing', () => readExpiryStreamRequests() === 2 && state().connection === 'expired' && host.textContent?.includes('The previous pairing ended. Enter a new code from Pi.') === true);
+      await new Promise<void>((done) => originalSetTimeout(done, 0));
+      await observeCommit();
+      if (state().capability || state().snapshot || state().candidateSet || state().lastReceivedAt !== null ||
+          host.textContent?.includes('Last sync:') || host.textContent?.includes('synthetic eight') || host.textContent?.includes('Branch 1') ||
+          expiryRetrySchedules !== 1 || readExpiryStreamRequests() !== 2) throw new Error('expired_state_or_retry_invalid');
+      passed.push('reconnect_410_clears_pairing_without_retry');
+    } else if (mode === 'manual-reconnect') {
       setPhase('manual_reconnect');
       const initialSignal = streams[0].signal;
       retryTimerArmed = true;
@@ -489,9 +514,9 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     }
   }
 
-  if (streams.length !== (mode === 'manual-reconnect' ? 2 : mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
-      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'manual-reconnect' || mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
-      revokeRequests !== (mode === 'revoke' ? 3 : 1) ||
+  if (streams.length !== (mode === 'reconnect-expired' ? 1 : mode === 'manual-reconnect' ? 2 : mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
+      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'reconnect-expired' || mode === 'manual-reconnect' || mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
+      revokeRequests !== (mode === 'reconnect-expired' ? 0 : mode === 'revoke' ? 3 : 1) ||
       (mode === 'revoke' && (activePairingCancels !== 1 || teardownPairingCancels !== 1)) || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
   }
