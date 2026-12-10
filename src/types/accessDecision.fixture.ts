@@ -30,4 +30,5 @@ assert(denies(run({ nowEpochMs: 100 })), 'expiry equality denies');
 assert(run({ currentPolicyRevision: 'p2' }).status === 'stale-policy', 'stale policy rejected');
 assert(decideAccess({ request: { ...request, principal: '' }, currentPolicyRevision: 'p1', policy, nowEpochMs: 1 }).status === 'invalid', 'invalid principal rejected');
 assert(decideAccess({ request, currentPolicyRevision: 'p1', policy: { ...policy, expiresAtMs: NaN }, nowEpochMs: 1 }).status === 'invalid', 'invalid expiry rejected');
-console.log('PASS access decision fixture (10 assertions)');
+assert(JSON.stringify(decideAccess({ request, currentPolicyRevision: 'p1', policy: null as unknown as typeof policy, nowEpochMs: 99 })) === JSON.stringify({ status: 'invalid' }), 'missing policy is invalid');
+console.log('PASS access decision fixture (11 assertions)');
