@@ -3,7 +3,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runLocalCandidateDraftPanelCheck() {
+export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' = 'draft') {
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') throw new Error('store_not_empty');
   const originalFetch = window.fetch;
@@ -24,6 +24,8 @@ export async function runLocalCandidateDraftPanelCheck() {
   let streamRequests = 0;
   let heartbeatRequests = 0;
   let revokeRequests = 0;
+  let closeRevokes = 0;
+  let closeCallbacks = 0;
   let unexpectedRequests = 0;
   const waitFor = async (label: string, predicate: () => boolean) => {
     while (performance.now() < deadline) {
@@ -42,7 +44,7 @@ export async function runLocalCandidateDraftPanelCheck() {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
     const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
     if (url.origin === 'http://localhost:3001' && !url.search && !url.hash && !url.username && !url.password) {
-      if (!tearingDown && url.pathname === '/api/pi/sessions/stream' && method === 'GET' && streamRequests === 0) {
+      if (!tearingDown && url.pathname === '/api/pi/sessions/stream' && method === 'GET' && streamRequests < (mode === 'close' ? 2 : 1)) {
         streamRequests++;
         return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } }),
           { headers: { 'content-type': 'text/event-stream' } });
@@ -51,7 +53,13 @@ export async function runLocalCandidateDraftPanelCheck() {
         heartbeatRequests++;
         return new Response(null, { status: 204 });
       }
+      if (mode === 'close' && !tearingDown && url.pathname === '/api/pi/sessions/revoke' && method === 'POST') {
+        if (new Headers(init?.headers).get('Authorization') !== 'Bearer fixture-only') throw new Error('close_revoke_scope');
+        closeRevokes++;
+        return new Response(null, { status: 204 });
+      }
       if (tearingDown && url.pathname === '/api/pi/sessions/revoke' && method === 'POST') {
+        if (mode === 'close' && new Headers(init?.headers).get('Authorization') !== 'Bearer fixture-new') throw new Error('teardown_revoke_scope');
         revokeRequests++;
         return new Response(null, { status: 204 });
       }
@@ -62,7 +70,7 @@ export async function runLocalCandidateDraftPanelCheck() {
   try {
     document.body.append(host);
     state().setPairing({ ...identity, capability: 'fixture-only', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
-    root.render(<PiSessionPanel onClose={() => undefined} />);
+    root.render(<PiSessionPanel onClose={() => { closeCallbacks++; }} />);
     await waitFor('stream_missing', () => !!stream && heartbeatRequests === 1);
     send('snapshot', snapshot);
     await waitFor('snapshot_missing', () => state().connection === 'connected' && state().snapshot?.sequence === 8);
@@ -101,6 +109,25 @@ export async function runLocalCandidateDraftPanelCheck() {
     await waitFor('draft_edit_missing', () => textarea.value === draft && button('Keep in panel')?.disabled === false);
     button('Keep in panel')?.click();
     await waitFor('draft_keep_missing', () => host.querySelector('[aria-label="Kept local draft for Branch 1"]')?.textContent === draft);
+    if (mode === 'close') {
+      button('Close Pi session panel')?.click();
+      await waitFor('close_clear_missing', () => closeCallbacks === 1 && closeRevokes === 1 && state().connection === 'revoked' &&
+        !state().capability && !state().snapshot && !state().candidateSet && state().lastReceivedAt === null &&
+        !host.querySelector('[aria-label="Kept local draft for Branch 1"]') && !host.textContent?.includes(draft) &&
+        !host.textContent?.includes('Draft cleared because') && !!host.querySelector('#pi-pairing-code'));
+      const replacement = { ...identity, pairingId: 'fixture-pair-new', pairEpoch: 'fixture-epoch-new' };
+      state().setPairing({ ...replacement, capability: 'fixture-new', expiresAt: Date.now() + 60_000, scope: 'visible-branch-and-turn-text' });
+      await waitFor('close_replacement_stream_missing', () => streamRequests === 2 && heartbeatRequests === 2);
+      const freshSnapshot = { ...snapshot, ...replacement, entries: [{ ...snapshot.entries[0], text: 'fresh synthetic input' }] };
+      send('snapshot', freshSnapshot);
+      await waitFor('close_replacement_snapshot_missing', () => state().connection === 'connected' && host.textContent?.includes('fresh synthetic input') === true);
+      const freshCandidate = { ...candidate, ...replacement, setId: 'fresh-set', branchId: 'fresh-branch' };
+      send('candidate', freshCandidate);
+      send('candidate', { ...freshCandidate, branchSequence: 1, state: 'streaming', delta: 'fresh synthetic output' });
+      send('candidate', { ...freshCandidate, branchSequence: 2, state: 'completed', setState: 'completed' });
+      await waitFor('close_replacement_output_missing', () => state().candidateSet?.branches[0]?.text === 'fresh synthetic output' && host.textContent?.includes('fresh synthetic output') === true);
+      if (host.textContent?.includes(draft) || host.querySelector('[aria-label="Kept local draft for Branch 1"]') || host.textContent?.includes('Draft cleared because') || closeCallbacks !== 1 || closeRevokes !== 1) throw new Error('close_stale_draft_returned');
+    } else {
     button('Edit draft')?.click();
     await waitFor('draft_reopen_missing', () => host.querySelector('textarea')?.value === draft);
     if (state().candidateSet?.branches[0]?.text !== original || !state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) ||
@@ -118,6 +145,7 @@ export async function runLocalCandidateDraftPanelCheck() {
     await waitFor('draft_invalidation_missing', () => state().snapshot?.sequence === 9 && state().candidateSet === null &&
       !host.querySelector('textarea') && !host.querySelector('[aria-label="Local draft for Branch 1"]') &&
       host.textContent?.includes('Draft cleared because') === true);
+    }
   } finally {
     tearingDown = true;
     try { root.unmount(); } finally {
@@ -127,6 +155,6 @@ export async function runLocalCandidateDraftPanelCheck() {
       window.fetch = originalFetch;
     }
   }
-  if (streamRequests !== 1 || heartbeatRequests !== 1 || revokeRequests !== 1 || unexpectedRequests !== 0) throw new Error('request_counts');
+  if (streamRequests !== (mode === 'close' ? 2 : 1) || heartbeatRequests !== (mode === 'close' ? 2 : 1) || revokeRequests !== 1 || closeRevokes !== (mode === 'close' ? 1 : 0) || closeCallbacks !== (mode === 'close' ? 1 : 0) || unexpectedRequests !== 0) throw new Error('request_counts');
   if (window.fetch !== originalFetch || host.isConnected || state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') throw new Error('teardown');
 }
