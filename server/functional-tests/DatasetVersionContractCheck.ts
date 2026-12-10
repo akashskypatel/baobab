@@ -56,6 +56,9 @@ function reject(input: DatasetReleaseInput, reason: string): void {
 
 const first = projectDatasetRelease(base);
 equal(first.status, "ready", "valid synthetic release projects");
+const teacherOnly = projectDatasetRelease({ ...base, members: base.members.map(item => item.recordId === "record-z"
+  ? { ...item, rights: { ...item.rights, purposes: ["teacher-example"] } } : item) });
+equal(teacherOnly, { status: "rejected", reason: "purpose-not-authorized" }, "teacher purpose alone does not authorize training or return a descriptor");
 if (first.status === "ready") {
   equal(first.descriptor.schema, "baobab-dataset-release-v1", "release descriptor is versioned");
   equal(first.descriptor.members.map(item => item.recordId),
