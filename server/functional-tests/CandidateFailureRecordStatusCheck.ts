@@ -141,6 +141,30 @@ async function run(): Promise<void> {
       method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
       payload: event(nextSetId, 2, nextBranchId, "streaming", 1, [nextBranchId], "second-generation synthetic"),
     })).statusCode, 204);
+    const nextStatusPayload = { pairingId, pairEpoch, setId: nextSetId, setGeneration: 2 };
+    const beforeLate = await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/status", headers: bridge, payload: nextStatusPayload });
+    assert.equal(beforeLate.statusCode, 200);
+    const beforeState = beforeLate.json();
+    const late = await app.inject({
+      method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
+      payload: event(setId, 1, branchId, "streaming", 3, [branchId, queuedId], "synthetic old generation"),
+    });
+    assert.equal(late.statusCode, 410);
+    assert.deepEqual(late.json(), { error: "candidate_set_retired" });
+    const afterLate = await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/status", headers: bridge, payload: nextStatusPayload });
+    assert.equal(afterLate.statusCode, 200);
+    const afterState = afterLate.json();
+    const selected = (value: typeof beforeState) => ({
+      setId: value.setId, generation: value.generation, state: value.state, totalBytes: value.totalBytes,
+      eventCount: value.eventCount, branchId: value.branches[0].branchId, branchState: value.branches[0].state,
+      sequence: value.branches[0].sequence, byteLength: value.branches[0].byteLength, branchEvents: value.branches[0].eventCount,
+    });
+    assert.deepEqual(selected(beforeState), {
+      setId: nextSetId, generation: 2, state: "active", totalBytes: Buffer.byteLength("second-generation synthetic"),
+      eventCount: 2, branchId: nextBranchId, branchState: "streaming", sequence: 1,
+      byteLength: Buffer.byteLength("second-generation synthetic"), branchEvents: 2,
+    });
+    assert.deepEqual(selected(afterState), selected(beforeState));
     assert.equal((await app.inject({
       method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
       payload: event(nextSetId, 2, nextBranchId, "error", 2, [nextBranchId], undefined, "branch_timeout"),
