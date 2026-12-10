@@ -147,6 +147,12 @@ const poisonResult = serializeScopeProjectionForCallerValidatedGrant(projectionR
 eq(poisonResult.status, "incomplete");
 ok(!("json" in poisonResult));
 eq(poisonGetterCalls, 0);
+const duplicateSource = fixture();
+duplicateSource.entries[1].sourceEntry.id = duplicateSource.entries[0].sourceEntry.id;
+const duplicateSourceResult = serializeScopeProjectionForCallerValidatedGrant(projectionRequest(duplicateSource));
+eq(duplicateSourceResult.status, "incomplete");
+eq(duplicateSourceResult.reason, "invalid-payload");
+ok(!("json" in duplicateSourceResult));
 const unsupported = fixture();
 unsupported.entries[0].messages[0].content = [{ type: "image", data: "synthetic-image" }];
 unsupported.messages = unsupported.entries.flatMap((entry) => entry.messages);
