@@ -85,6 +85,11 @@ try {
   const committedDuplicate = writerDb.transaction(() => append(writerDb, first))();
   assert.equal(committedDuplicate, "identical_existing_event");
 
+  const changedCorrelation = { ...first, correlationId: "correlation-other" };
+  assert.equal(writerDb.transaction(() => append(writerDb, changedCorrelation))(), "conflict");
+  assert.equal(readBody(observerDb, first.eventId), firstBody, "correlation conflict preserves the exact committed body");
+  assert.equal(countRows(observerDb, first.eventId), 1, "correlation conflict preserves one event row");
+
   const changedBody = event({ reasonCode: "policy_denied", decision: "deny" });
   const conflict = writerDb.transaction(() => append(writerDb, changedBody))();
   assert.equal(conflict, "conflict");
