@@ -656,17 +656,22 @@ async function pairSession(ctx: ExtensionContext): Promise<void> {
 }
 
 function reportStatus(ctx: ExtensionContext): void {
+  const pair = activePair;
+  const pairMatchesSession = !pair || ctx.sessionManager.getSessionId() === pair.sessionId;
   let message: string;
   let level: "info" | "warning" = "info";
-  if (!activePair) {
+  if (!pair) {
     message = "Baobab pairing is disabled.";
-  } else if (activePair.approved) {
-    message = activePair.connected ? "Baobab is connected to this Pi session." : "Baobab is disconnected. The next sync will replace the snapshot.";
-    if (!activePair.connected) level = "warning";
+  } else if (!pairMatchesSession) {
+    message = "Baobab is paired to a different Pi session.";
+    level = "warning";
+  } else if (pair.approved) {
+    message = pair.connected ? "Baobab is connected to this Pi session." : "Baobab is disconnected. The next sync will replace the snapshot.";
+    if (!pair.connected) level = "warning";
   } else {
     message = "Baobab pairing is waiting for the local code exchange.";
   }
-  ctx.ui.notify(`${message}\n${formatCandidateCapabilityReport(activePair)}`, level);
+  ctx.ui.notify(`${message}\n${formatCandidateCapabilityReport(pairMatchesSession ? pair : null)}`, level);
 }
 
 function scopeProjectionCaptureIsCurrent(

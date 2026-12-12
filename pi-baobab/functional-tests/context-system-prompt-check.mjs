@@ -699,6 +699,40 @@ try {
       includes(notifications.at(-1), "Actual endpoint/server/model identity: UNKNOWN");
       includes(notifications.at(-1), "Engine support: UNKNOWN for all 11 listed capabilities.");
       eq(fetchCalls.length, targetBefore.requests, "target_bound_status_no_fetch");
+      const originalStatusSession = sessionId;
+      const mismatchBefore = { requests: fetchCalls.length, posts: snapshotPosts, confirms: captureConfirmCalls,
+        projection: projectionReads, allTools: getAllToolsReads, activeTools: getActiveToolsReads, prompt: getSystemPromptReads,
+        providers: providerRegistrations, removals: providerRemovals, modelCalls, registryReads, notices: notifications.length };
+      try {
+        sessionId = "unrelated-status-session";
+        await command("status", ctx);
+        eq(notifications.length, mismatchBefore.notices + 1, "status_mismatch_one_notice");
+        eq(notificationLevels.at(-1), "warning", "status_mismatch_warning_level");
+        includes(notifications.at(-1), "Baobab is paired to a different Pi session.");
+        includes(notifications.at(-1), "Last requested origin/model: UNKNOWN (No request target available for this pairing)");
+        includes(notifications.at(-1), "Actual endpoint/server/model identity: UNKNOWN");
+        excludes(notifications.at(-1), "127.0.0.1:9931");
+        excludes(notifications.at(-1), "target-reset-model");
+        excludes(notifications.at(-1), "session-live-fixture");
+        eq(fetchCalls.length, mismatchBefore.requests, "status_mismatch_no_fetch");
+        eq(snapshotPosts, mismatchBefore.posts, "status_mismatch_no_snapshot");
+        eq(captureConfirmCalls, mismatchBefore.confirms, "status_mismatch_no_consent");
+        eq(projectionReads, mismatchBefore.projection, "status_mismatch_no_projection");
+        eq(getAllToolsReads, mismatchBefore.allTools, "status_mismatch_no_all_tools");
+        eq(getActiveToolsReads, mismatchBefore.activeTools, "status_mismatch_no_active_tools");
+        eq(getSystemPromptReads, mismatchBefore.prompt, "status_mismatch_no_prompt");
+        eq(providerRegistrations, mismatchBefore.providers, "status_mismatch_no_provider_registration");
+        eq(providerRemovals, mismatchBefore.removals, "status_mismatch_no_provider_removal");
+        eq(modelCalls, mismatchBefore.modelCalls, "status_mismatch_no_model_call");
+        eq(registryReads, mismatchBefore.registryReads, "status_mismatch_no_registry_read");
+      } finally { sessionId = originalStatusSession; }
+      const restoredStatusNotices = notifications.length;
+      await command("status", ctx);
+      eq(notifications.length, restoredStatusNotices + 1, "status_restored_one_notice");
+      eq(notificationLevels.at(-1), "info", "status_restored_info_level");
+      ok(notifications.at(-1).startsWith("Baobab is connected to this Pi session."));
+      includes(notifications.at(-1), 'Last requested origin/model: "http://127.0.0.1:9931" model "target-reset-model" (request metadata only)');
+      eq(fetchCalls.length, targetBefore.requests, "status_restored_no_fetch");
       const invalidNotices = notifications.length;
       await command("candidate malformed", ctx);
       eq(notifications.length, invalidNotices + 1, "target_invalid_one_notice");
