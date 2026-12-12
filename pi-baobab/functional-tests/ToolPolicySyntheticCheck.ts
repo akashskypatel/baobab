@@ -48,6 +48,7 @@ for (const replacement of [
   { ...request, sessionRevision: { ...request.sessionRevision, acceptedSnapshotSequence: 1 } },
   { ...request, sessionRevision: { ...request.sessionRevision, pairEpoch: "epoch-b" } },
   { ...request, resourceId: "resource-b" },
+  { ...request, argumentDigest: "digest-b" },
   { ...request, scopeCatalogRevision: "scope-r2" },
   { ...request, toolRegistryRevision: "tools-r2" },
 ]) {
