@@ -3218,6 +3218,8 @@ Candidate-draft focus-switch fixture (supporting synthetic UI evidence only; no 
 
 Completed-branch output-expiry follow-up (supporting synthetic rendered evidence only; no requirement promotion): at `7f8742c`, panel blob `15aa02883e529ac1d6b98e3cdbc6d3cdab713b0c` and fixture blob `99a0f583bbe707f128ec37b5deec5ec4657b28fa` check unexpired guidance and completed/expired output/copy/notice behavior. Its offline no-emit/build passed (`3182DD0C…`). Rendered synthetic browser PASS `A83B0FD40CD0E128044BD76233B1B2706CB791B1ED4C53B106C40C10AC5CDCFA` used 756 CSS px and one navigation; exact session/process/port cleanup is recorded. The separate reconnect-expired fixture retains its own R1 TS2367 failure (`F4604D8B…`), R2 offline no-emit/build (`14F28DDA…`), and rendered synthetic PASS (`89539F90…`) as recorded above. No live expiry or server behavior is established.
 
+Transient reconnect recovery (supporting synthetic rendered evidence only; no requirement promotion): at `3acc3ff`, the replay fixture is blob `b7645782c32cf8e0061204e5199c023715d73277` and the panel remains `15aa02883e529ac1d6b98e3cdbc6d3cdab713b0c`. The original R1 preflight stopped on a malformed fixture Git-hash pin before Docker execution; it is not a failed Docker run. A correction sidecar (`0452B44F…`) fixed only the fixture Git hash. The corrected offline no-emit/build passed (`CA6A8C69…`), and rendered synthetic reconnect recovery passed at 1076 CSS px/one navigation (`1BC39133…`) with cleanup recorded. This does not establish live recovery, 401/403 behavior, or requirement completion.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
