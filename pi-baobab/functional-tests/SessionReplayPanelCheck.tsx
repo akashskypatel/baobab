@@ -4,7 +4,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' | 'manual-reconnect' | 'reconnect-expired' | 'completed-expiry' = 'replay') {
+export async function runSessionReplayPanelCheck(setPhase: (phase: string) => void = () => {}, mode: 'replay' | 'warnings' | 'retirement' | 'lease' | 'revoke' | 'cancelled-copy' | 'manual-reconnect' | 'reconnect-expired' | 'completed-expiry' | 'reconnect-transient-503' = 'replay') {
   setPhase('initial');
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') {
@@ -18,6 +18,9 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
   let retryTimer: { callback: () => void; cancelled: boolean } | undefined;
   let retryTimerCaptured = false;
   let retryTimerArmed = false;
+  const controlledRetryTimers: { id: number; delay: number; callback: () => void; cancelled: boolean; fired: boolean }[] = [];
+  let transientRetryArmed = false;
+  let transientStreamAttempts = 0;
   let expiryRetrySchedules = 0;
   let expiryStreamRequests = 0;
   const readExpiryStreamRequests = () => expiryStreamRequests;
@@ -157,6 +160,10 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
     const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
     if (url.origin === 'http://localhost:3001' && !url.search && !url.hash && !url.username && !url.password) {
+      if (!tearingDown && mode === 'reconnect-transient-503' && url.pathname === '/api/pi/sessions/stream' && method === 'GET') {
+        transientStreamAttempts += 1;
+        if (transientStreamAttempts === 2) return new Response(null, { status: 503 });
+      }
       if (!tearingDown && mode === 'reconnect-expired' && url.pathname === '/api/pi/sessions/stream' && method === 'GET') {
         expiryStreamRequests += 1;
         if (expiryStreamRequests > 1) return new Response(null, { status: 410 });
@@ -205,10 +212,15 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
 
   try {
     window.fetch = guard;
-    if (mode === 'manual-reconnect' || mode === 'reconnect-expired') {
+    if (mode === 'manual-reconnect' || mode === 'reconnect-expired' || mode === 'reconnect-transient-503') {
       window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+        if (mode === 'reconnect-transient-503' && transientRetryArmed && (timeout === 1_000 || timeout === 2_000) && typeof handler === 'function') {
+          const id = -12400 - controlledRetryTimers.length;
+          controlledRetryTimers.push({ id, delay: timeout, callback: () => handler(...args), cancelled: false, fired: false });
+          return id;
+        }
         if (mode === 'reconnect-expired' && retryTimerArmed && (timeout === 1_000 || timeout === 2_000)) expiryRetrySchedules += 1;
-        if (retryTimerArmed && !retryTimerCaptured && timeout === 1_000 && typeof handler === 'function') {
+        if ((mode === 'manual-reconnect' || mode === 'reconnect-expired') && retryTimerArmed && !retryTimerCaptured && timeout === 1_000 && typeof handler === 'function') {
           retryTimerCaptured = true;
           retryTimer = { callback: () => handler(...args), cancelled: false };
           return -12346;
@@ -216,6 +228,8 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
         return originalSetTimeout(handler, timeout, ...args);
       }) as typeof window.setTimeout;
       window.clearTimeout = ((id?: number) => {
+        const controlled = controlledRetryTimers.find((timer) => timer.id === id);
+        if (controlled) { controlled.cancelled = true; return; }
         if (id === -12346 && retryTimer) { retryTimer.cancelled = true; return; }
         originalClearTimeout(id);
       }) as typeof window.clearTimeout;
@@ -274,7 +288,44 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
       passed.push('newer_idle_clears_warning');
     }
 
-    if (mode === 'completed-expiry') {
+    if (mode === 'reconnect-transient-503') {
+      setPhase('transient_503');
+      const initialCandidate = { ...candidate, snapshotSequence: idle.sequence };
+      const partialText = 'synthetic candidate retained across reconnect';
+      await sendAndDrain(0, 'candidate', initialCandidate);
+      await sendAndDrain(0, 'candidate', { ...initialCandidate, branchSequence: 1, state: 'streaming', delta: partialText });
+      await waitFor('transient_initial_candidate_missing', () => state().candidateSet?.branches[0]?.text === partialText && host.textContent?.includes(partialText) === true);
+      const cachedSnapshot = state().snapshot;
+      const cachedCandidateSet = state().candidateSet;
+      const cachedSyncTime = state().lastReceivedAt;
+      if (!cachedSnapshot || !cachedCandidateSet || cachedSyncTime === null) throw new Error('transient_cache_precondition_missing');
+      transientRetryArmed = true;
+      streams[0].controller.close();
+      await waitFor('transient_first_retry_wait_missing', () => state().connection === 'disconnected' && controlledRetryTimers.length === 1);
+      const fireRetry = async (index: number, expectedDelay: number) => {
+        const timer = controlledRetryTimers[index];
+        if (!timer || timer.delay !== expectedDelay || timer.cancelled || timer.fired) throw new Error('transient_retry_timer_invalid');
+        timer.fired = true;
+        timer.callback();
+      };
+      await fireRetry(0, 1_000);
+      const transportWarning = 'Baobab cannot reach the Pi session. The last snapshot may be stale.';
+      await waitFor('transient_http_warning_missing', () => transientStreamAttempts === 2 && streams.length === 1 && state().connection === 'disconnected' && state().error === transportWarning && controlledRetryTimers.length === 2);
+      await observeCommit();
+      if (state().capability !== 'fixture-only' || state().snapshot !== cachedSnapshot || state().candidateSet !== cachedCandidateSet || state().lastReceivedAt !== cachedSyncTime ||
+          !host.textContent?.includes('The view is stale. Baobab is retrying the local session stream.') || !host.textContent?.includes(transportWarning) || !host.textContent?.includes(partialText) || !host.textContent?.includes('Last sync:')) {
+        throw new Error('transient_failure_did_not_retain_stale_view');
+      }
+      await fireRetry(1, 2_000);
+      await waitFor('transient_recovery_stream_missing', () => transientStreamAttempts === 3 && streams.length === 2);
+      await sendAndDrain(1, 'snapshot', idle);
+      await waitFor('transient_recovery_missing', () => state().connection === 'connected' && state().error === null && host.textContent?.includes('Connected · read only') === true);
+      await observeCommit();
+      if (transientStreamAttempts !== 3 || state().snapshot !== cachedSnapshot || state().candidateSet !== cachedCandidateSet ||
+          state().candidateSet?.branches[0]?.text !== partialText || !host.textContent?.includes(partialText) || host.textContent?.includes(transportWarning) || host.textContent?.includes('The view is stale. Baobab is retrying the local session stream.') ||
+          controlledRetryTimers.length !== 2) throw new Error('transient_recovery_changed_cached_candidate');
+      passed.push('transient_http_503_retains_and_recovers_cached_view');
+    } else if (mode === 'completed-expiry') {
       setPhase('completed_expiry');
       const branch = { ...candidate, snapshotSequence: idle.sequence };
       const output = 'synthetic completed output';
@@ -527,9 +578,10 @@ export async function runSessionReplayPanelCheck(setPhase: (phase: string) => vo
     }
   }
 
-  if (streams.length !== (mode === 'completed-expiry' ? 1 : mode === 'reconnect-expired' ? 1 : mode === 'manual-reconnect' ? 2 : mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
-      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'completed-expiry' || mode === 'reconnect-expired' || mode === 'manual-reconnect' || mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
+  if (streams.length !== (mode === 'reconnect-transient-503' ? 2 : mode === 'completed-expiry' ? 1 : mode === 'reconnect-expired' ? 1 : mode === 'manual-reconnect' ? 2 : mode === 'cancelled-copy' ? 1 : mode === 'revoke' ? 3 : mode === 'lease' ? 2 : mode === 'retirement' ? 3 : mode === 'warnings' ? 1 : 4) ||
+      heartbeatRequests !== (mode === 'revoke' ? 3 : mode === 'lease' ? 4 : mode === 'retirement' ? 2 : 1) || cancelRequests !== (mode === 'completed-expiry' || mode === 'reconnect-transient-503' || mode === 'reconnect-expired' || mode === 'manual-reconnect' || mode === 'cancelled-copy' || mode === 'revoke' || mode === 'lease' || mode === 'retirement' ? 0 : 4) ||
       revokeRequests !== (mode === 'reconnect-expired' ? 0 : mode === 'revoke' ? 3 : 1) ||
+      (mode === 'reconnect-transient-503' && (transientStreamAttempts !== 3 || controlledRetryTimers.length !== 2 || controlledRetryTimers.some((timer) => !timer.fired || timer.cancelled))) ||
       (mode === 'revoke' && (activePairingCancels !== 1 || teardownPairingCancels !== 1)) || unexpectedRequests !== 0) {
     throw new Error('fixture_request_counts_including_teardown');
   }
