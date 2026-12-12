@@ -25,6 +25,9 @@ try {
  check(reconcileOperation({...observe,scope:'empty',resolveSettlement:()=>false}),{status:'unresolved'});
  check(b.prepare('SELECT COUNT(*) AS n FROM sealed_catalog_ops_v1 WHERE scope=?').get('empty'),{n:0});
  check(b.prepare('SELECT COUNT(*) AS n FROM sealed_catalog_receipts_v1 WHERE scope=?').get('empty'),{n:0});
+ let deniedSettlementCalls=0;
+ check(reconcileOperation({...observe,scope:'empty',resolveObservation:()=>'deny',resolveSettlement:()=>{deniedSettlementCalls++;return true;}}),{status:'denied'});
+ check(deniedSettlementCalls,0);
  check(reconcileOperation({...observe,scope:'empty',resolveSettlement:()=>true}),{status:'absent'});
  check(beginIntent({db:a,inventory:{...inventory,splitRole:'invalid' as 'train'},resolveAuthority:allow}).status,'invalid');
  check(reconcileOperation({...observe,successorRef:'wrong',resolveObservation:request => request.successorRef === inventory.successorRef && request.receiptId === inventory.receiptId ? 'allow' : 'deny'}),{status:'denied'});
