@@ -41,6 +41,9 @@ assert.deepEqual(decideToolAction(request, { ...facts, osRestriction: "unknown" 
 assert.deepEqual(decideToolAction(request, facts, null, 1000),
   { version: 1, outcome: "deny", reason: "approval-required" }, "missing approval");
 
+const movedBranch = { ...request, branch: "branch-b" };
+assert.deepEqual(decideToolAction(movedBranch, { ...facts, binding: movedBranch }, approval, 1000),
+  { version: 1, outcome: "deny", reason: "approval-mismatch" }, "changed branch invalidates old approval");
 for (const replacement of [
   { ...request, sessionRevision: { ...request.sessionRevision, acceptedSnapshotSequence: 1 } },
   { ...request, sessionRevision: { ...request.sessionRevision, pairEpoch: "epoch-b" } },
