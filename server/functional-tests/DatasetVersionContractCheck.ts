@@ -110,6 +110,12 @@ reject({ ...base, members: [
   member({ recordId: "record-e", recordRevision: "r-e", split: "evaluation", relatedGroupId: "shared-group" }),
 ] }, "group-crosses-splits");
 reject({ ...base, trainingProvenanceGroupIds: ["group-record-eval"] }, "training-provenance-overlap");
+const fallbackTrain = member({ recordId: "fallback-train", recordRevision: "r-train", split: "train", relatedGroupId: null, sourceIdentity: "shared-source" });
+const fallbackEval = member({ recordId: "fallback-eval", recordRevision: "r-eval", split: "evaluation", relatedGroupId: null, sourceIdentity: "shared-source" });
+const fallbackInput = { ...base, members: [fallbackTrain, fallbackEval] };
+equal(projectDatasetRelease(fallbackInput), { status: "rejected", reason: "group-crosses-splits" }, "shared fallback source rejects without descriptor");
+equal(projectDatasetRelease({ ...fallbackInput, members: [fallbackTrain, { ...fallbackEval, sourceIdentity: "other-source" }] }).status,
+  "ready", "distinct fallback sources allow split separation");
 reject({ ...base, members: [member({ recordId: "record-r", recordRevision: "r1", split: "train", rights: {
   recordId: "some-other-record", recordRevision: "r1", purposes: ["training"],
 } })] }, "rights-subject-mismatch");
