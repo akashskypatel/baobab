@@ -3,7 +3,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' = 'draft') {
+export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' | 'focus-switch' = 'draft') {
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') throw new Error('store_not_empty');
   const originalFetch = window.fetch;
@@ -13,10 +13,10 @@ export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' =
   const identity = { pairingId: 'fixture-pair', bridgeId: 'fixture-bridge', sessionId: 'fixture-session', pairEpoch: 'fixture-epoch' };
   const snapshot: PiSessionSnapshot = { ...identity, protocolVersion: 1, sequence: 8, state: 'idle', entryCount: 1,
     entries: [{ id: 'V8', parentId: null, role: 'user', text: 'synthetic input' }] };
-  const candidate: PiCandidateSetEvent = { ...identity, type: 'candidate', setId: 'fixture-set', setGeneration: 1,
-    baseEntryId: 'V8', snapshotSequence: 8, branchId: 'fixture-branch', branchIndex: 0, branchCount: 1,
+  const candidate = (branchId: string, branchIndex: number, branchCount: 1 | 2 = 1): PiCandidateSetEvent => ({ ...identity, type: 'candidate', setId: 'fixture-set', setGeneration: 1,
+    baseEntryId: 'V8', snapshotSequence: 8, branchId, branchIndex, branchCount,
     branchSequence: 0, setState: 'active', state: 'pending', setStopRequested: false, outputExpired: false,
-    cancelRequested: false, modelId: 'fixture-model', requestedTokensPerBranch: 1, requestedTokensTotal: 1 };
+    cancelRequested: false, modelId: 'fixture-model', requestedTokensPerBranch: 1, requestedTokensTotal: branchCount });
   const original = '<baobab-inert-marker>synthetic original</baobab-inert-marker>';
   const draft = 'synthetic edited draft';
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -74,14 +74,40 @@ export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' =
     await waitFor('stream_missing', () => !!stream && heartbeatRequests === 1);
     send('snapshot', snapshot);
     await waitFor('snapshot_missing', () => state().connection === 'connected' && state().snapshot?.sequence === 8);
-    send('candidate', candidate);
-    send('candidate', { ...candidate, branchSequence: 1, state: 'streaming', delta: original });
-    send('candidate', { ...candidate, branchSequence: 2, state: 'completed', setState: 'completed' });
+    const candidateA = candidate(mode === 'focus-switch' ? 'fixture-branch-a' : 'fixture-branch', 0, mode === 'focus-switch' ? 2 : 1);
+    send('candidate', candidateA);
+    send('candidate', { ...candidateA, branchSequence: 1, state: 'streaming', delta: original });
+    let originalB = '';
+    let candidateB: PiCandidateSetEvent | null = null;
+    if (mode === 'focus-switch') {
+      originalB = 'synthetic second branch original';
+      candidateB = { ...candidateA, branchId: 'fixture-branch-b', branchIndex: 1 };
+      send('candidate', { ...candidateB, state: 'queued' });
+      send('candidate', { ...candidateA, branchSequence: 2, state: 'completed', setState: 'active' });
+      send('candidate', { ...candidateB, branchSequence: 1, state: 'pending' });
+      send('candidate', { ...candidateB, branchSequence: 2, state: 'streaming', delta: originalB });
+      send('candidate', { ...candidateB, branchSequence: 3, state: 'completed', setState: 'completed' });
+    } else {
+      send('candidate', { ...candidateA, branchSequence: 2, state: 'completed', setState: 'completed' });
+    }
     await waitFor('branch_missing', () => state().candidateSet?.branches[0]?.state === 'completed' && !!button('Reject Branch 1'));
     if (!Array.from(host.querySelectorAll('div')).some((element) => element.textContent === original) ||
         host.querySelector('baobab-inert-marker')) throw new Error('candidate_text_not_inert');
+    await waitFor('branch_two_missing', () => { const currentSet = state().candidateSet; return mode !== 'focus-switch' || (currentSet !== null && currentSet.branches.length === 2 && currentSet.branches[1].state === 'completed'); });
+    if (mode === 'focus-switch') {
+      const focusButton = (branch: number, focused: boolean) => button(`${focused ? 'Focused' : 'Focus'} Branch ${branch} for review`);
+      const focusLabel = (text: string) => Array.from(host.querySelectorAll('article')).find((item) => item.textContent?.includes(text));
+      button('Focus Branch 1 for review')?.click();
+      await waitFor('focus_a_missing', () => state().candidateSet?.reviewFocusBranchId === 'fixture-branch-a' && focusButton(1, true)?.getAttribute('aria-pressed') === 'true' && Array.from(host.querySelectorAll('button[aria-pressed="true"]')).length === 1 && focusButton(2, false)?.getAttribute('aria-pressed') === 'false');
+      const sectionA = focusLabel(original);
+      const sectionB = focusLabel(originalB);
+      if (!sectionA?.textContent?.includes('Focused for review') || !sectionB?.textContent?.includes('Not focused') || !host.textContent?.includes(original) || !host.textContent?.includes(originalB) || state().candidateSet?.setId !== candidateA.setId || state().candidateSet?.generation !== candidateA.setGeneration || state().candidateSet?.baseEntryId !== candidateA.baseEntryId || state().candidateSet?.snapshotSequence !== candidateA.snapshotSequence || state().candidateSet?.rejectedBranchIds.length !== 0 || state().candidateSet?.branches[0]?.text !== original || state().candidateSet?.branches[1]?.text !== originalB) throw new Error('focus_a_changed_outputs_or_identity');
+      button('Focus Branch 2 for review')?.click();
+      await waitFor('focus_b_missing', () => state().candidateSet?.reviewFocusBranchId === 'fixture-branch-b' && focusButton(2, true)?.getAttribute('aria-pressed') === 'true' && Array.from(host.querySelectorAll('button[aria-pressed="true"]')).length === 1 && focusButton(1, false)?.getAttribute('aria-pressed') === 'false');
+      if (!sectionA.textContent?.includes('Not focused') || !sectionB.textContent?.includes('Focused for review') || !host.textContent?.includes(original) || !host.textContent?.includes(originalB) || state().candidateSet?.setId !== candidateA.setId || state().candidateSet?.generation !== candidateA.setGeneration || state().candidateSet?.baseEntryId !== candidateA.baseEntryId || state().candidateSet?.snapshotSequence !== candidateA.snapshotSequence || state().candidateSet?.rejectedBranchIds.length !== 0 || state().candidateSet?.branches[0]?.text !== original || state().candidateSet?.branches[1]?.text !== originalB) throw new Error('focus_b_changed_identity_or_outputs');
+    }
     button('Reject Branch 1')?.click();
-    await waitFor('rejection_missing', () => state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) === true && !!button('Edit a copy of Branch 1'));
+    await waitFor('rejection_missing', () => state().candidateSet?.rejectedBranchIds.includes(candidateA.branchId) === true && !!button('Edit a copy of Branch 1'));
     button('Edit a copy of Branch 1')?.click();
     await waitFor('draft_editor_missing', () => !!host.querySelector('textarea'));
     const textarea = host.querySelector('textarea');
@@ -121,7 +147,7 @@ export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' =
       const freshSnapshot = { ...snapshot, ...replacement, entries: [{ ...snapshot.entries[0], text: 'fresh synthetic input' }] };
       send('snapshot', freshSnapshot);
       await waitFor('close_replacement_snapshot_missing', () => state().connection === 'connected' && host.textContent?.includes('fresh synthetic input') === true);
-      const freshCandidate = { ...candidate, ...replacement, setId: 'fresh-set', branchId: 'fresh-branch' };
+      const freshCandidate = { ...candidate('fresh-branch', 0), ...replacement, setId: 'fresh-set' };
       send('candidate', freshCandidate);
       send('candidate', { ...freshCandidate, branchSequence: 1, state: 'streaming', delta: 'fresh synthetic output' });
       send('candidate', { ...freshCandidate, branchSequence: 2, state: 'completed', setState: 'completed' });
@@ -130,14 +156,14 @@ export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' =
     } else {
     button('Edit draft')?.click();
     await waitFor('draft_reopen_missing', () => host.querySelector('textarea')?.value === draft);
-    if (state().candidateSet?.branches[0]?.text !== original || !state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) ||
+    if (state().candidateSet?.branches[0]?.text !== original || !state().candidateSet?.rejectedBranchIds.includes(candidateA.branchId) ||
         !host.textContent?.includes(original) || !host.textContent?.includes('Rejected')) throw new Error('original_or_rejection_changed');
     button('Discard draft')?.click();
     await waitFor('draft_discard_missing', () => !host.querySelector('textarea') &&
       !host.querySelector('[aria-label="Kept local draft for Branch 1"]') && !!button('Edit a copy of Branch 1'));
-    if (state().candidateSet?.setId !== candidate.setId || state().candidateSet?.generation !== candidate.setGeneration ||
-        state().candidateSet?.branches[0]?.branchId !== candidate.branchId || state().candidateSet?.branches[0]?.text !== original ||
-        !state().candidateSet?.rejectedBranchIds.includes(candidate.branchId) || !host.textContent?.includes(original) ||
+    if (state().candidateSet?.setId !== candidateA.setId || state().candidateSet?.generation !== candidateA.setGeneration ||
+        state().candidateSet?.branches[0]?.branchId !== candidateA.branchId || state().candidateSet?.branches[0]?.text !== original ||
+        !state().candidateSet?.rejectedBranchIds.includes(candidateA.branchId) || !host.textContent?.includes(original) ||
         !host.textContent?.includes('Rejected')) throw new Error('discard_changed_original_or_rejection');
     button('Edit a copy of Branch 1')?.click();
     await waitFor('fresh_copy_missing', () => host.querySelector('textarea')?.value === original);
