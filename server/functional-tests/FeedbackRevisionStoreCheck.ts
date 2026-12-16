@@ -87,6 +87,29 @@ try {
       { ...identity, revisionId: second.revisionId, previousRevision: first.revisionId, author: "author-a", signal: "preference", consent: "revoked" },
     ],
   });
+  const replacementIdentity = { ...identity, subjectRevision: "branch-r2" };
+  const syntheticAllow: WriteAuthority = () => ({ status: "allow", author: "author-a" });
+  const originalRows = observer.prepare("SELECT * FROM feedback_revisions_v1 ORDER BY revision_id").all();
+  const originalHeads = observer.prepare("SELECT * FROM feedback_series_v1").all();
+  assert.deepEqual(appendFeedback({ db, intent: { ...intent, identity: replacementIdentity,
+    operationId: "replacement-cross-head", expectedHead: third.revisionId }, resolveAuthority: syntheticAllow }), { status: "conflict" });
+  assert.deepEqual(observer.prepare("SELECT * FROM feedback_revisions_v1 ORDER BY revision_id").all(), originalRows);
+  assert.deepEqual(observer.prepare("SELECT * FROM feedback_series_v1").all(), originalHeads);
+  const replacement = appendFeedback({ db, intent: { ...intent, identity: replacementIdentity,
+    operationId: "replacement-genesis", expectedHead: null }, resolveAuthority: syntheticAllow });
+  assert.equal(replacement.status, "committed");
+  if (replacement.status !== "committed") throw new Error("unreachable");
+  const originalAfterReplacement = readFeedbackSnapshot({ db: observer, identity, expectedHead: third.revisionId, resolveObservation: () => "allow" });
+  assert.deepEqual(originalAfterReplacement, independent, "replacement preserves original history");
+  const replacementSnapshot = readFeedbackSnapshot({ db: observer, identity: replacementIdentity,
+    expectedHead: replacement.revisionId, resolveObservation: () => "allow" });
+  assert.equal(replacementSnapshot.status, "ready");
+  if (replacementSnapshot.status !== "ready") throw new Error("unreachable");
+  assert.deepEqual(projectFeedbackHistory({ identity: replacementIdentity, expectedHead: replacement.revisionId,
+    revisions: replacementSnapshot.snapshot, conflict: "clear" }), {
+    status: "ready", current: { ...replacementIdentity, revisionId: replacement.revisionId, previousRevision: null,
+      author: "author-a", signal: "correction", consent: "granted" }, superseded: [],
+  });
   console.log("PASS FeedbackRevisionStoreCheck");
 } finally {
   if (other?.inTransaction) other.exec("ROLLBACK");
