@@ -3224,6 +3224,8 @@ Completed-branch output-expiry follow-up (supporting synthetic rendered evidence
 
 Transient reconnect recovery (supporting synthetic rendered evidence only; no requirement promotion): at `3acc3ff`, the replay fixture is blob `b7645782c32cf8e0061204e5199c023715d73277` and the panel remains `15aa02883e529ac1d6b98e3cdbc6d3cdab713b0c`. The original R1 preflight stopped on a malformed fixture Git-hash pin before Docker execution; it is not a failed Docker run. A correction sidecar (`0452B44F…`) fixed only the fixture Git hash. The corrected offline no-emit/build passed (`CA6A8C69…`), and rendered synthetic reconnect recovery passed at 1076 CSS px/one navigation (`1BC39133…`) with cleanup recorded. This does not establish live recovery, 401/403 behavior, or requirement completion.
 
+Training worker coalesced terminal fixture (supporting synthetic transport evidence only; no requirement promotion): at `4419f29`, `training-worker-coalesced-terminal.check.ts` blob `584326e3e2a31d9a2dea824842c628e987c078b5` is pinned to transport `0aa701df4d23ff49d8a127c5e05847b375d18d0a` and protocol `49cc146a13b9754a3d02438ad822e6d089bdba42`. Worker reports one Bun exit 0 with empty stdout/stderr: valid controls pass, while a completed-plus-progress coalesced batch rejects as a whole and invalidity stays sticky. This is synthetic batch-validation evidence only; it does not establish a Python worker, training, or qualification.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
