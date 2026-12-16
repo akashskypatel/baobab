@@ -5,6 +5,7 @@ assert.deepEqual(resolveAdapterSelectionConflict({ candidateIds: [] }), { status
 assert.deepEqual(resolveAdapterSelectionConflict({ candidateIds: ['adapter-a'] }), {
   status: 'candidate-unambiguous', candidateId: 'adapter-a',
 });
+assert.deepEqual(resolveAdapterSelectionConflict({ candidateIds: ['adapter-a'], explicitChoice: ' ' }), { status: 'invalid-input' });
 assert.deepEqual(resolveAdapterSelectionConflict({ candidateIds: ['adapter-a', 'adapter-b'] }), {
   status: 'explicit-selection-required',
 });
