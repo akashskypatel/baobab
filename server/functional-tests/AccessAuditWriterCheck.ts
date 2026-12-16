@@ -137,6 +137,17 @@ try {
   });
   writerDb.transaction(() => assert.equal(append(writerDb, authenticatedDeny), "inserted_in_transaction"))();
   assert.equal(countRows(observerDb, authenticatedDeny.eventId), 1);
+  assert.equal(readBody(observerDb, authenticatedDeny.eventId), JSON.stringify({
+    eventId: "event-auth-deny",
+    correlationId: "correlation-auth-deny",
+    occurredAtMs: 1_800_000_000_000,
+    operation: "read-file-text",
+    actor: { kind: "application-principal", principalRef: "principal-1" },
+    subject: null,
+    scopeRef: null,
+    decision: "deny",
+    reasonCode: "resource_unavailable",
+  }), "writer preserves the supplied synthetic denial fields canonically");
 
   writerDb.exec(`CREATE TRIGGER synthetic_access_audit_failure
     BEFORE INSERT ON access_audit_events
