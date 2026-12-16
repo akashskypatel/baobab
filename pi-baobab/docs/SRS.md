@@ -3236,6 +3236,8 @@ Required-primary criterion fixture (supporting synthetic input validation only; 
 
 Training worker coalesced terminal fixture (supporting synthetic transport evidence only; no requirement promotion): at `4419f29`, `training-worker-coalesced-terminal.check.ts` blob `584326e3e2a31d9a2dea824842c628e987c078b5` is pinned to transport `0aa701df4d23ff49d8a127c5e05847b375d18d0a` and protocol `49cc146a13b9754a3d02438ad822e6d089bdba42`. Worker reports one Bun exit 0 with empty stdout/stderr: valid controls pass, while a completed-plus-progress coalesced batch rejects as a whole and invalidity stays sticky. This is synthetic batch-validation evidence only; it does not establish a Python worker, training, or qualification.
 
+Training worker stale-attempt fixture (supporting synthetic transport evidence only; no requirement promotion): at `7e24923`, `training-worker-stale-attempt.check.ts` blob `4a191004af80e05e372e06c021e34001462d1c8c` is pinned to transport `0aa701df4d23ff49d8a127c5e05847b375d18d0a` and protocol `49cc146a13b9754a3d02438ad822e6d089bdba42`. Worker reports one Bun run, exit 0, empty streams, normal exit, and matching pins. An old-attempt completion is ignored without advancing sequence; current progress is accepted at that same sequence in a synthetic running session. No spawned worker, live training, or qualification is established.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
