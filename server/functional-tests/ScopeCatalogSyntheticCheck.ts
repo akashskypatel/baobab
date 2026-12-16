@@ -84,6 +84,9 @@ withDatabase((db, reopen) => {
   assert.equal(noOpRename.catalog.revision, rename.catalog.revision);
   assert.deepEqual(noOpRename.catalog, beforeNoOpRename);
   assert.deepEqual(readScopeCatalog(db), beforeNoOpRename);
+  assert.deepEqual(renameScope(db, beforeRename.revision, child.scopeId, "Renamed child"),
+    { status: "stale", catalog: beforeNoOpRename });
+  assert.deepEqual(readScopeCatalog(db), beforeNoOpRename);
   assert.equal(db.prepare<[string], { display_name: string }>("SELECT display_name FROM training_scopes WHERE scope_id = ?")
     .get(child.scopeId)?.display_name, "Renamed child");
 
