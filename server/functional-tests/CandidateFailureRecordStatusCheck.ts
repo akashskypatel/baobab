@@ -181,6 +181,57 @@ async function run(): Promise<void> {
       terminalReason: "no_automatic_retry",
     });
     assert.notEqual(nextStatus.branches[0].failureRecord.operationId, failedBranch.failureRecord.operationId, "new generation has a new operation identity");
+    const thirdSetId = randomUUID();
+    const thirdBranchId = randomUUID();
+    const thirdQueuedId = randomUUID();
+    const thirdIds = [thirdBranchId, thirdQueuedId];
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
+      payload: event(thirdSetId, 3, thirdBranchId, "pending", 0, thirdIds) })).statusCode, 204);
+    const thirdDelta = "synthetic first";
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
+      payload: event(thirdSetId, 3, thirdBranchId, "streaming", 1, thirdIds, thirdDelta) })).statusCode, 204);
+    const thirdPayload = { pairingId, pairEpoch, setId: thirdSetId, setGeneration: 3 };
+    const thirdStatus = async () => app.inject({ method: "POST", url: "/api/pi/sessions/candidates/status", headers: bridge, payload: thirdPayload });
+    const beforeCancelResponse = await thirdStatus();
+    assert.equal(beforeCancelResponse.statusCode, 200);
+    const beforeCancel = beforeCancelResponse.json();
+    const activeBefore = beforeCancel.branches.find((branch: { branchId: string }) => branch.branchId === thirdBranchId);
+    assert.equal(activeBefore.state, "streaming");
+    assert.equal(activeBefore.sequence, 1);
+    assert.equal(activeBefore.eventCount, 2);
+    assert.equal(activeBefore.byteLength, Buffer.byteLength(thirdDelta));
+    assert.equal(beforeCancel.state, "active");
+    assert.equal(beforeCancel.eventCount, 3);
+    assert.equal(beforeCancel.totalBytes, Buffer.byteLength(thirdDelta));
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/cancel", headers: browser,
+      payload: { pairingId, pairEpoch, setId: thirdSetId, setGeneration: 3, branchId: thirdQueuedId } })).statusCode, 204);
+    const afterCancelResponse = await thirdStatus();
+    assert.equal(afterCancelResponse.statusCode, 200);
+    const afterCancel = afterCancelResponse.json();
+    const queuedAfter = afterCancel.branches.find((branch: { branchId: string }) => branch.branchId === thirdQueuedId);
+    assert.equal(queuedAfter.state, "cancelled");
+    assert.equal(queuedAfter.sequence, 1);
+    assert.equal(queuedAfter.eventCount, 2);
+    assert.equal(queuedAfter.startedAt, null);
+    assert.deepEqual(afterCancel.branches.find((branch: { branchId: string }) => branch.branchId === thirdBranchId), activeBefore);
+    assert.equal(afterCancel.state, "active");
+    assert.equal(afterCancel.eventCount, 4);
+    assert.equal(afterCancel.totalBytes, beforeCancel.totalBytes);
+    const thirdNextDelta = " continued";
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
+      payload: event(thirdSetId, 3, thirdBranchId, "streaming", 2, thirdIds, thirdNextDelta) })).statusCode, 204);
+    const continuedResponse = await thirdStatus();
+    assert.equal(continuedResponse.statusCode, 200);
+    const continued = continuedResponse.json();
+    const activeContinued = continued.branches.find((branch: { branchId: string }) => branch.branchId === thirdBranchId);
+    assert.equal(continued.state, "active");
+    assert.equal(continued.eventCount, 5);
+    assert.equal(continued.totalBytes, Buffer.byteLength(thirdDelta + thirdNextDelta));
+    assert.equal(activeContinued.state, "streaming");
+    assert.equal(activeContinued.sequence, 2);
+    assert.equal(activeContinued.eventCount, 3);
+    assert.equal(activeContinued.byteLength, Buffer.byteLength(thirdDelta + thirdNextDelta));
+    assert.deepEqual(continued.branches.find((branch: { branchId: string }) => branch.branchId === thirdQueuedId), queuedAfter);
   } finally {
     await app.close();
     db.close();
