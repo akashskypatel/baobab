@@ -107,6 +107,11 @@ try {
     '-ApiBase', 'not a URL'
   ) -ExpectedMessage 'Reference input preflight failed: The model file is not the approved converted F16 output.'
 
+  Assert-PreflightFailure -RunnerArguments @(
+    '-LlamaServerPath', $script:serverFile,
+    '-ModelPath', $script:modelFile,
+    '-ChatTemplatePath', (Join-Path $fixtureRoot 'missing-template.jinja')
+  ) -ExpectedMessage 'Reference input preflight failed: reviewed generic base-text template file is missing or unreadable.'
   $runnerTempDirs = @(Get-ChildItem -LiteralPath $script:childTemp -Directory -Filter 'baobab-pi-candidate-*')
   $evidenceRoot = Join-Path $script:childProfile '.codex\evidence'
   if ($runnerTempDirs.Count -ne 0 -or (Test-Path -LiteralPath $evidenceRoot)) {
