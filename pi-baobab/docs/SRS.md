@@ -3242,6 +3242,8 @@ Training worker stale-attempt fixture (supporting synthetic transport evidence o
 
 Explicit-missing evaluation metric fixture (supporting synthetic input-validation evidence only; no requirement promotion): at `a1be30b`, `evaluation-acceptance-guard.check.ts` blob `3d7c92b6e54587a4dbd23e939d78029b7210628b` adds one case where a present candidate metric with `status: 'missing'` and `value: null` blocks the gate as `correctness:missing`; helper `9d21d70591f72c83bbde8cf2280f1de30e18a3a1` is unchanged. Worker reports Bun exit 0, empty complete streams, normal termination, and matching pre/post pins. This is synthetic input-validation evidence only; it does not establish actual criteria, provenance, evaluation acceptance, or FV completion.
 
+Restore row-mismatch rejection fixture (supporting synthetic restore evidence only; no requirement promotion): at `c6be24d`, `IsolatedRestoreSyntheticCheck.ts` blob `4e30b0b63cc0058cb73fd08aac4ebca34853b77a` adds a valid trusted-manifest case whose independently pinned database row timestamp conflicts; it is rejected before staging as `row-mismatch` while the source manifest, database, blobs, and destination sentinel remain byte-exact and no destination entry is added, with the original positive control preserved. Restore module `77f44fdd25d482105ce7822c6e04edadac7fbec9` is unchanged. Main verified the retained result `FFD205956FA4BB6754075DD47830C50518885922670B391AC5AB70A47662890C` with all six zero phases, pass, post-publish pins, and absence checks. This is synthetic trusted-manifest validation only; it does not establish real recovery, custody, durability, or FV completion.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
