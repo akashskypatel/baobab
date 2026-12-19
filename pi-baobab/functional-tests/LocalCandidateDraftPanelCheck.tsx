@@ -3,7 +3,7 @@ import { PiSessionPanel } from '../../src/components/pi/PiSessionPanel';
 import { usePiSessionStore } from '../../src/store/usePiSessionStore';
 import type { PiCandidateSetEvent, PiSessionSnapshot } from '../../src/types/piSession';
 
-export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' | 'focus-switch' = 'draft') {
+export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' | 'focus-switch' | 'stale-response' = 'draft') {
   const state = usePiSessionStore.getState;
   if (state().capability || state().snapshot || state().candidateSet || state().connection !== 'unpaired') throw new Error('store_not_empty');
   const originalFetch = window.fetch;
@@ -74,7 +74,15 @@ export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' |
     await waitFor('stream_missing', () => !!stream && heartbeatRequests === 1);
     send('snapshot', snapshot);
     await waitFor('snapshot_missing', () => state().connection === 'connected' && state().snapshot?.sequence === 8);
-    const candidateA = candidate(mode === 'focus-switch' ? 'fixture-branch-a' : 'fixture-branch', 0, mode === 'focus-switch' ? 2 : 1);
+    const initialCandidate = candidate(mode === 'focus-switch' ? 'fixture-branch-a' : 'fixture-branch', 0, mode === 'focus-switch' ? 2 : 1);
+    if (mode === 'stale-response') {
+      send('candidate', initialCandidate);
+      send('candidate', { ...initialCandidate, branchSequence: 1, state: 'streaming', delta: 'old synthetic output' });
+      send('candidate', { ...initialCandidate, branchSequence: 2, state: 'completed', setState: 'completed' });
+    }
+    const candidateA = mode === 'stale-response'
+      ? { ...initialCandidate, setId: 'fixture-replacement-set', setGeneration: 2 }
+      : initialCandidate;
     send('candidate', candidateA);
     send('candidate', { ...candidateA, branchSequence: 1, state: 'streaming', delta: original });
     let originalB = '';
@@ -135,6 +143,35 @@ export async function runLocalCandidateDraftPanelCheck(mode: 'draft' | 'close' |
     await waitFor('draft_edit_missing', () => textarea.value === draft && button('Keep in panel')?.disabled === false);
     button('Keep in panel')?.click();
     await waitFor('draft_keep_missing', () => host.querySelector('[aria-label="Kept local draft for Branch 1"]')?.textContent === draft);
+    if (mode === 'stale-response') {
+      const replay: PiCandidateSetEvent = { ...candidateA, branchSequence: 2, state: 'completed',
+        setState: 'completed', replay: true, text: original };
+      const staleReplays: PiCandidateSetEvent[] = [
+        { ...replay, setGeneration: 1 },
+        { ...replay, setId: initialCandidate.setId },
+      ];
+      for (const stale of staleReplays) {
+        const before = state();
+        const publications: Array<{ previous: ReturnType<typeof state>; current: ReturnType<typeof state> }> = [];
+        const unsubscribe = usePiSessionStore.subscribe((current, previous) => { publications.push({ previous, current }); });
+        try {
+          send('candidate', stale);
+          send('candidate', replay);
+          await waitFor('stale_response_witness_missing', () => publications.length > 0);
+          if (publications.length !== 1 || publications[0].previous !== before || publications[0].current === before ||
+              publications[0].current !== state()) throw new Error('stale_response_published');
+          await waitFor('stale_response_draft_missing', () => host.querySelector('[aria-label="Kept local draft for Branch 1"]')?.textContent === draft &&
+            host.textContent?.includes(original) === true && host.textContent?.includes('Rejected') === true);
+          const current = state();
+          if (current.candidateSet?.setId !== candidateA.setId || current.candidateSet.generation !== candidateA.setGeneration ||
+              current.candidateSet.baseEntryId !== candidateA.baseEntryId || current.candidateSet.snapshotSequence !== candidateA.snapshotSequence ||
+              current.candidateSet.branches[0]?.branchId !== candidateA.branchId || current.candidateSet.branches[0]?.text !== original ||
+              !current.candidateSet.rejectedBranchIds.includes(candidateA.branchId) || host.textContent?.includes('Draft cleared because')) {
+            throw new Error('stale_response_changed_draft_or_source');
+          }
+        } finally { unsubscribe(); }
+      }
+    }
     if (mode === 'close') {
       button('Close Pi session panel')?.click();
       await waitFor('close_clear_missing', () => closeCallbacks === 1 && closeRevokes === 1 && state().connection === 'revoked' &&
