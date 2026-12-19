@@ -305,4 +305,91 @@ try {
   stopStability?.();
   state().clearPairing();
 }
+
+// Reused branch IDs cannot let captured actions from an older set change its replacement.
+const selectionPair = { ...claim, pairingId: 'selection-pair', pairEpoch: 'selection-epoch', capability: 'selection-fixture' };
+const selectionSnapshot = { ...snapshot, pairingId: selectionPair.pairingId, pairEpoch: selectionPair.pairEpoch };
+const reusedBranchId = 'reused-branch';
+const selectionEvent = (setId, setGeneration, branchSequence, branchState, setState, delta) => ({
+  ...candidate, pairingId: selectionPair.pairingId, bridgeId: selectionPair.bridgeId,
+  sessionId: selectionPair.sessionId, pairEpoch: selectionPair.pairEpoch,
+  setId, setGeneration, baseEntryId: 'V8', snapshotSequence: selectionSnapshot.sequence,
+  branchId: reusedBranchId, branchIndex: 0, branchCount: 1, requestedTokensTotal: 1,
+  branchSequence, state: branchState, setState, ...(delta === undefined ? {} : { delta }),
+});
+const oldSetId = 'selection-set-old';
+const newSetId = 'selection-set-new';
+const replacementText = 'replacement branch output';
+state().setPairing(selectionPair);
+state().setSnapshot(selectionSnapshot);
+state().setConnection('connected', null, selectionPair.pairingId);
+assert.equal(sessionRevisionFromState(state())?.sessionId, selectionPair.sessionId, 'replacement fixture has current session revision');
+state().setCandidateEvent(selectionEvent(oldSetId, 1, 0, 'pending', 'active'));
+state().setCandidateEvent(selectionEvent(oldSetId, 1, 1, 'streaming', 'active', 'old branch output'));
+state().setCandidateEvent(selectionEvent(oldSetId, 1, 2, 'completed', 'completed'));
+assert.equal(state().candidateSet?.branches[0]?.text, 'old branch output');
+state().setCandidateEvent(selectionEvent(newSetId, 2, 0, 'pending', 'active'));
+state().setCandidateEvent(selectionEvent(newSetId, 2, 1, 'streaming', 'active', replacementText));
+state().setCandidateEvent(selectionEvent(newSetId, 2, 2, 'completed', 'completed'));
+const replacementSet = state().candidateSet;
+const replacementSnapshot = state().snapshot;
+assert.ok(replacementSet);
+assert.equal(replacementSet?.setId, newSetId);
+assert.equal(replacementSet?.generation, 2);
+assert.equal(replacementSet?.branches[0]?.branchId, reusedBranchId);
+assert.equal(replacementSet?.branches[0]?.text, replacementText);
+assert.equal(replacementSet?.reviewFocusBranchId, null);
+assert.deepEqual(replacementSet?.rejectedBranchIds, []);
+
+const assertStaleSelectionNoOp = (label, expectedRoot, expectedFocus, expectedRejected, action) => {
+  const before = state();
+  assert.equal(before, expectedRoot, `${label} starts at expected replacement state`);
+  action();
+  assert.equal(state(), before, `${label} preserves exact store state`);
+  assert.equal(state().candidateSet, expectedRoot.candidateSet, `${label} preserves replacement set reference`);
+  assert.equal(state().pairingId, selectionPair.pairingId, `${label} preserves pairing`);
+  assert.equal(state().bridgeId, selectionPair.bridgeId, `${label} preserves bridge`);
+  assert.equal(state().sessionId, selectionPair.sessionId, `${label} preserves session`);
+  assert.equal(state().pairEpoch, selectionPair.pairEpoch, `${label} preserves epoch`);
+  assert.equal(state().snapshot, replacementSnapshot, `${label} preserves source snapshot`);
+  assert.equal(state().candidateSet?.setId, newSetId, `${label} preserves replacement set ID`);
+  assert.equal(state().candidateSet?.generation, 2, `${label} preserves replacement generation`);
+  assert.equal(state().candidateSet?.baseEntryId, candidate.baseEntryId, `${label} preserves source entry`);
+  assert.equal(state().candidateSet?.snapshotSequence, candidate.snapshotSequence, `${label} preserves source sequence`);
+  assert.equal(state().candidateSet?.branches[0]?.branchId, reusedBranchId, `${label} preserves reused branch ID`);
+  assert.equal(state().candidateSet?.branches[0]?.state, 'completed', `${label} preserves terminal state`);
+  assert.equal(state().candidateSet?.branches[0]?.text, replacementText, `${label} preserves output`);
+  assert.equal(state().candidateSet?.reviewFocusBranchId ?? null, expectedFocus, `${label} preserves focus metadata`);
+  assert.deepEqual(state().candidateSet?.rejectedBranchIds, expectedRejected, `${label} preserves rejection metadata`);
+};
+const replacementBeforeStaleActions = state();
+assert.equal(replacementBeforeStaleActions.candidateSet?.reviewFocusBranchId, null);
+assert.deepEqual(replacementBeforeStaleActions.candidateSet?.rejectedBranchIds, []);
+for (const [label, staleSetId, staleGeneration] of [
+  ['stale_set_id', oldSetId, 2],
+  ['stale_generation', newSetId, 1],
+]) {
+  assertStaleSelectionNoOp(`${label}_focus`, replacementBeforeStaleActions, null, [],
+    () => state().focusCandidateBranch(staleSetId, staleGeneration, reusedBranchId));
+  assertStaleSelectionNoOp(`${label}_reject`, replacementBeforeStaleActions, null, [],
+    () => state().setCandidateBranchRejected(staleSetId, staleGeneration, reusedBranchId, true));
+}
+state().focusCandidateBranch(newSetId, 2, reusedBranchId);
+assert.equal(state().candidateSet?.reviewFocusBranchId, reusedBranchId, 'matching focus action is applied');
+state().setCandidateBranchRejected(newSetId, 2, reusedBranchId, true);
+assert.deepEqual(state().candidateSet?.rejectedBranchIds, [reusedBranchId], 'matching reject action is applied');
+const replacementAfterCurrentActions = state();
+for (const [label, staleSetId, staleGeneration] of [
+  ['stale_set_id', oldSetId, 2],
+  ['stale_generation', newSetId, 1],
+]) {
+  assertStaleSelectionNoOp(`${label}_unreject`, replacementAfterCurrentActions, reusedBranchId, [reusedBranchId],
+    () => state().setCandidateBranchRejected(staleSetId, staleGeneration, reusedBranchId, false));
+}
+state().setCandidateBranchRejected(newSetId, 2, reusedBranchId, false);
+assert.deepEqual(state().candidateSet?.rejectedBranchIds, [], 'matching unreject action is applied');
+assert.equal(state().candidateSet?.reviewFocusBranchId, reusedBranchId, 'matching unreject preserves focus');
+assert.equal(state().candidateSet?.branches[0]?.text, replacementText, 'matching unreject preserves output');
+passed.push('stale_selection_actions_cannot_change_replacement_with_reused_branch_id');
+state().clearPairing();
 console.log(JSON.stringify({ passed, streams: streams.length, retryStreams: retryStarted }));
