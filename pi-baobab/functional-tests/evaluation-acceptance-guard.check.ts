@@ -150,6 +150,13 @@ assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
     ] },
   ],
 }), { status: 'blocked', reasons: ['approved-adapter:general-correctness:regression'] });
+assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
+  required, candidate,
+  baselines: [
+    { label: 'base-model', metrics: [baseline[1]] },
+    { label: 'approved-adapter', metrics: [approvedAdapterBaseline[0], { ...approvedAdapterBaseline[1], value: 92 }] },
+  ],
+}), { status: 'blocked', reasons: ['base-model:correctness:missing', 'approved-adapter:general-correctness:regression'] });
 // A metric missing from one applicable baseline blocks even when the other
 // baseline compares cleanly; the reason identifies the affected baseline.
 assert.deepEqual(evaluateAcceptanceGateAcrossBaselines({
