@@ -203,6 +203,14 @@ async function run(): Promise<void> {
     assert.equal(beforeCancel.state, "active");
     assert.equal(beforeCancel.eventCount, 3);
     assert.equal(beforeCancel.totalBytes, Buffer.byteLength(thirdDelta));
+    const thirdNextDelta = " continued";
+    const wrongModel = await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
+      payload: { ...event(thirdSetId, 3, thirdBranchId, "streaming", 2, thirdIds, thirdNextDelta), modelId: "other-model" } });
+    assert.equal(wrongModel.statusCode, 409);
+    assert.deepEqual(wrongModel.json(), { error: "candidate_set_identity_mismatch" });
+    const afterWrongModelResponse = await thirdStatus();
+    assert.equal(afterWrongModelResponse.statusCode, 200);
+    assert.deepEqual(afterWrongModelResponse.json(), beforeCancel);
     assert.equal(beforeCancel.stopRequested, false);
     const queuedBeforeStart = beforeCancel.branches.find((branch: { branchId: string }) => branch.branchId === thirdQueuedId);
     assert.equal(queuedBeforeStart.state, "queued");
@@ -231,7 +239,6 @@ async function run(): Promise<void> {
     assert.equal(afterCancel.state, "active");
     assert.equal(afterCancel.eventCount, 4);
     assert.equal(afterCancel.totalBytes, beforeCancel.totalBytes);
-    const thirdNextDelta = " continued";
     assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
       payload: event(thirdSetId, 3, thirdBranchId, "streaming", 2, thirdIds, thirdNextDelta) })).statusCode, 204);
     const continuedResponse = await thirdStatus();
