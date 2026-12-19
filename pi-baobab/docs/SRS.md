@@ -3262,6 +3262,8 @@ Undeclared extra restore blob fixture (supporting synthetic closed-directory rej
 
 Candidate model identity binding fixture: at `4d6f3d9`, `CandidateFailureRecordStatusCheck.ts` blob `be02de2f75437b1009a89955d74ccc619443e635` verifies that a change to `modelId` alone returns HTTP 409 (`candidate_set_identity_mismatch`) and leaves the full candidate status unchanged. The same sequence-2 delta with the original model ID succeeds. The route is unchanged at `04a129416c7cdd5eedb0f88460413eb1e857e447`. Runtime Terra reported exit 0 for the strict typecheck and fixture, followed by exact container absence on the pinned daemon. Main verified the three saved gate hashes (prefixes `3426505E`, `105FF8C8`, `123336D8`) and four separate empty captures in `verify-1b9eb84a26a84f7891720ec53f8cfe46`. Evidence covers synthetic candidate event handling only.
 
+Mounted replacement draft fixture: at `e193459`, `LocalCandidateDraftPanelCheck.tsx` blob `1ad9f665a1d9b673d52f97f96713638eb1fa4e7d` verifies that wrong-set and stale-generation replays leave the replacement draft intact and that the matching replay is accepted. The production panel and store are unchanged. The final offline receipt `FC9208423331475E05E4A04BDB33BC560B625522DA8A8794A4A0A4B9C26CBC1E` was journaled after each phase and records zero exits for typecheck and build. Render receipt `138D7987CB91B3328C4885DBA4F17530988AABD640A20BEE3037C3BD6BE39D35` records `PASS StaleDraftResponseCheck` after 644 ms and zero listeners on port 5191. Interactive reported one isolated loopback navigation and browser and process cleanup. Evidence covers the synthetic mounted replay only.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
