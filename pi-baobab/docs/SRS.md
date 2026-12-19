@@ -3264,6 +3264,18 @@ Candidate model identity binding fixture: at `4d6f3d9`, `CandidateFailureRecordS
 
 Mounted replacement draft fixture: at `e193459`, `LocalCandidateDraftPanelCheck.tsx` blob `1ad9f665a1d9b673d52f97f96713638eb1fa4e7d` verifies that wrong-set and stale-generation replays leave the replacement draft intact and that the matching replay is accepted. The production panel and store are unchanged. The final offline receipt `FC9208423331475E05E4A04BDB33BC560B625522DA8A8794A4A0A4B9C26CBC1E` was journaled after each phase and records zero exits for typecheck and build. Render receipt `138D7987CB91B3328C4885DBA4F17530988AABD640A20BEE3037C3BD6BE39D35` records `PASS StaleDraftResponseCheck` after 644 ms and zero listeners on port 5191. Interactive reported one isolated loopback navigation and browser and process cleanup. Evidence covers the synthetic mounted replay only.
 
+### Work-plan evidence cross-reference
+
+The work-plan tickets below remain in progress. These synthetic checks support the listed behaviors. Requirement and functional verification statuses reflect their separate acceptance criteria.
+
+| Work-plan ticket | Fixture commit | SRS evidence commit | Verified synthetic behavior |
+|---|---|---|---|
+| `eval/companion` | `7338450` | `de4e219` | Dual-baseline failure reporting |
+| `datasets/foundation` | `9a78545` | `826ece9` | Distinct dataset record/revision tuples |
+| `recovery/companion` | `85af933` | `6675635` | Rejection of an undeclared restore blob |
+| `generate/foundation` | `4d6f3d9` | `bfdca0a` | Candidate model identity matching |
+| `graph-ui/companion` | `e193459` | `68bbe7d` | Mounted replacement draft preservation during stale replay |
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
