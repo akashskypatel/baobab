@@ -74,6 +74,24 @@ try {
   rejectManifest({...manifest,database:{...manifest.database,sha256:sha256(Buffer.from('wrong'))}});
   rejectManifest({...manifest,restorePoint:{...manifest.restorePoint,snapshotId:'different'}});
   rejectManifest({...manifest,artifacts:[{...artifacts[0],artifactPath:'../escape'},artifacts[1]]});
+  // A valid, trusted manifest must still agree with its independently pinned database rows.
+  const mismatchManifest = Buffer.from(JSON.stringify({ ...manifest, artifacts: [
+    { ...artifacts[0], createdAtMs: artifacts[0].createdAtMs + 1 }, artifacts[1],
+  ] }));
+  writeFileSync(join(packageRoot,'manifest.json'),mismatchManifest);
+  const mismatchDbBefore = readFileSync(dbPath);
+  const mismatchBlobsBefore = artifacts.map(a => readFileSync(join(packageRoot,a.artifactPath)));
+  const mismatchSentinelBefore = readFileSync(join(restoreRoot,'sentinel.bin'));
+  assert.deepEqual(restoreSynthetic({...input,trustedManifestSha256:sha256(mismatchManifest)}), {
+    status:'rejected', postPublishVerification:null, error:'Error: row-mismatch',
+  }, 'valid manifest metadata conflicting with DB row is rejected');
+  assert.deepEqual(readFileSync(join(packageRoot,'manifest.json')),mismatchManifest, 'mismatched manifest remains byte-exact');
+  assert.deepEqual(readFileSync(dbPath),mismatchDbBefore, 'source DB remains byte-exact after row mismatch');
+  artifacts.forEach((a,i) => assert.deepEqual(readFileSync(join(packageRoot,a.artifactPath)),mismatchBlobsBefore[i],
+    'source blob remains byte-exact after row mismatch'));
+  assert.deepEqual(readdirSync(restoreRoot),['sentinel.bin'], 'row mismatch adds no destination entries');
+  assert.deepEqual(readFileSync(join(restoreRoot,'sentinel.bin')),mismatchSentinelBefore, 'destination sentinel remains byte-exact');
+  writeFileSync(join(packageRoot,'manifest.json'),manifestBytes);
   writeFileSync(join(packageRoot,'db','baobab.db-wal'),Buffer.from('sidecar'));
   assert.equal(restoreSynthetic(input).status,'rejected');
   unlinkSync(join(packageRoot,'db','baobab.db-wal'));
