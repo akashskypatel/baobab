@@ -134,6 +134,15 @@ reject({ ...base, members: [
   member({ recordId: "record-cross", recordRevision: "r-train", split: "train", relatedGroupId: "group-train" }),
   member({ recordId: "record-cross", recordRevision: "r-eval", split: "evaluation", relatedGroupId: "group-eval" }),
 ] }, "record-crosses-splits");
+const sameRecordR1 = member({ recordId: "record-same", recordRevision: "r1", split: "train", relatedGroupId: "same-group" });
+const sameRecordR2 = member({ recordId: "record-same", recordRevision: "r2", split: "train", relatedGroupId: "same-group" });
+const sameRecordInput = { ...base, members: [sameRecordR1, sameRecordR2] };
+const sameRecordReady = projectDatasetRelease(sameRecordInput);
+equal(sameRecordReady.status, "ready", "same record revisions in the same split and group project");
+if (sameRecordReady.status === "ready") equal(sameRecordReady.descriptor.members.map(item => item.recordRevision),
+  ["r1", "r2"], "both exact record revisions are retained");
+equal(projectDatasetRelease({ ...sameRecordInput, members: [sameRecordR1, { ...sameRecordR2, relatedGroupId: "other-group" }] }),
+  { status: "rejected", reason: "record-crosses-splits" }, "same record revisions with different groups reject without descriptor");
 reject({ ...base, members: [member({ recordId: "protected-answer", recordRevision: "r-secret", split: "train",
   protectedEvaluation: true, rights: { recordId: "protected-answer", recordRevision: "r-secret", purposes: ["training"] },
 })] }, "protected-evaluation-in-train");
