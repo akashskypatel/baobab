@@ -232,6 +232,64 @@ async function run(): Promise<void> {
     assert.equal(activeContinued.eventCount, 3);
     assert.equal(activeContinued.byteLength, Buffer.byteLength(thirdDelta + thirdNextDelta));
     assert.deepEqual(continued.branches.find((branch: { branchId: string }) => branch.branchId === thirdQueuedId), queuedAfter);
+    // Separate pairing keeps this cap case independent of generations 1–3.
+    const capPairingId = randomUUID();
+    const capBridgeId = `synthetic-${randomUUID()}`;
+    const capSessionId = `synthetic-${randomUUID()}`;
+    const capCode = randomBytes(16).toString("hex").toUpperCase();
+    const capToken = randomBytes(32).toString("hex");
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/pairings", headers: host,
+      payload: { protocolVersion: 1, pairingId: capPairingId, bridgeId: capBridgeId, sessionId: capSessionId,
+        pairingCodeHash: digest(capCode), bridgeTokenHash: digest(capToken) } })).statusCode, 201);
+    const capClaim = await app.inject({ method: "POST", url: "/api/pi/pairings/claim", headers: host,
+      payload: { code: capCode, consentToVisibleText: true, consentVersion: 1 } });
+    assert.equal(capClaim.statusCode, 200);
+    const capEpoch = capClaim.json().pairEpoch as string;
+    const capBridge = { ...host, authorization: `Bearer ${capToken}` };
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/snapshot", headers: capBridge,
+      payload: { protocolVersion: 1, pairingId: capPairingId, bridgeId: capBridgeId, sessionId: capSessionId,
+        pairEpoch: capEpoch, sequence: 1, state: "idle", entryCount: 1,
+        entries: [{ id: "base-entry", parentId: null, role: "user", text: "synthetic cap input" }] } })).statusCode, 204);
+    const capSetId = randomUUID();
+    const capBranchId = randomUUID();
+    const capQueuedId = randomUUID();
+    const capIds = [capBranchId, capQueuedId];
+    const capEvent = (state: "pending" | "streaming", sequence: number, delta?: string) => ({
+      ...event(capSetId, 1, capBranchId, state, sequence, capIds, delta),
+      pairingId: capPairingId, bridgeId: capBridgeId, sessionId: capSessionId, pairEpoch: capEpoch,
+    });
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: capBridge,
+      payload: capEvent("pending", 0) })).statusCode, 204);
+    const retained = "synthetic retained";
+    assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: capBridge,
+      payload: capEvent("streaming", 1, retained) })).statusCode, 204);
+    const capStatus = async () => app.inject({ method: "POST", url: "/api/pi/sessions/candidates/status", headers: capBridge,
+      payload: { pairingId: capPairingId, pairEpoch: capEpoch, setId: capSetId, setGeneration: 1 } });
+    const capBeforeResponse = await capStatus();
+    assert.equal(capBeforeResponse.statusCode, 200);
+    const capBefore = capBeforeResponse.json();
+    const capBeforeBranch = capBefore.branches.find((branch: { branchId: string }) => branch.branchId === capBranchId);
+    const capQueuedBefore = capBefore.branches.find((branch: { branchId: string }) => branch.branchId === capQueuedId);
+    assert.equal(capBeforeBranch.state, "streaming");
+    assert.equal(capBeforeBranch.byteLength, Buffer.byteLength(retained));
+    assert.equal(capQueuedBefore.state, "queued");
+    const oversized = "x".repeat(8193);
+    assert.equal(Buffer.byteLength(oversized), 8193);
+    const rejected = await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: capBridge,
+      payload: capEvent("streaming", 2, oversized) });
+    assert.equal(rejected.statusCode, 413);
+    assert.deepEqual(rejected.json(), { error: "candidate_branch_output_limit" });
+    const capAfterResponse = await capStatus();
+    assert.equal(capAfterResponse.statusCode, 200);
+    const capAfter = capAfterResponse.json();
+    const capAfterBranch = capAfter.branches.find((branch: { branchId: string }) => branch.branchId === capBranchId);
+    assert.equal(capAfter.totalBytes, capBefore.totalBytes);
+    assert.equal(capAfterBranch.byteLength, capBeforeBranch.byteLength);
+    assert.deepEqual(capAfter.branches.find((branch: { branchId: string }) => branch.branchId === capQueuedId), capQueuedBefore);
+    assert.deepEqual(capAfterBranch.failureRecord, {
+      operationId: createHash("sha256").update(`baobab.failure-record.v1:${capEpoch}:1:${capBranchId}`).digest("hex"),
+      attempt: 1, class: "output_limit", retryable: false, partialRef: null, terminalReason: "no_automatic_retry",
+    });
   } finally {
     await app.close();
     db.close();
