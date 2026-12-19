@@ -21,6 +21,7 @@ assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate }), {
   ],
 });
 assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate: [candidate[1]] }), { status: 'blocked', reasons: ['correctness:missing'] });
+assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate: [{ ...candidate[0], status: 'missing', value: null }, candidate[1]] }), { status: 'blocked', reasons: ['correctness:missing'] });
 assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate: [{ ...candidate[0], status: 'failed' }, candidate[1]] }), { status: 'blocked', reasons: ['correctness:failed'] });
 assert.deepEqual(evaluateAcceptanceGate({ required, baseline: [], candidate }), { status: 'blocked', reasons: ['correctness:missing', 'general-correctness:missing'] });
 assert.deepEqual(evaluateAcceptanceGate({ required, baseline, candidate: [{ ...candidate[0], comparisonKey: 'different-profile' }, candidate[1]] }), { status: 'blocked', reasons: ['correctness:incomparable'] });
