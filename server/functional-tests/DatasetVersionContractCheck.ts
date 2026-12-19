@@ -89,6 +89,13 @@ equal(utf8Order.status, "ready", "Unicode synthetic IDs project");
 if (utf8Order.status === "ready") equal(utf8Order.descriptor.members.map(item => item.recordId),
   ["", "𐀀"], "domain array ordering uses UTF-8 bytes; JCS object-key sorting remains separate");
 
+const tupleBoundary = projectDatasetRelease({ ...base, members: [
+  member({ recordId: "record:a", recordRevision: "r1", split: "train", relatedGroupId: "group-a" }),
+  member({ recordId: "record", recordRevision: "a:r1", split: "train", relatedGroupId: "group-b" }),
+] });
+equal(tupleBoundary.status, "ready", "distinct colon-bearing member tuples project");
+if (tupleBoundary.status === "ready") equal(tupleBoundary.descriptor.members.map(item => [item.recordId, item.recordRevision]),
+  [["record", "a:r1"], ["record:a", "r1"]], "ordered exact member tuples are retained separately");
 reject({ ...base, members: [...base.members, member({ recordId: "record-a", recordRevision: "revision-a", split: "train" })] },
   "duplicate-record-revision");
 reject({ ...base, members: [member({ recordId: "record-l", recordRevision: "r-l", split: "train", lineageIds: ["same", "same"] })] },
