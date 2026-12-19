@@ -203,6 +203,20 @@ async function run(): Promise<void> {
     assert.equal(beforeCancel.state, "active");
     assert.equal(beforeCancel.eventCount, 3);
     assert.equal(beforeCancel.totalBytes, Buffer.byteLength(thirdDelta));
+    assert.equal(beforeCancel.stopRequested, false);
+    const queuedBeforeStart = beforeCancel.branches.find((branch: { branchId: string }) => branch.branchId === thirdQueuedId);
+    assert.equal(queuedBeforeStart.state, "queued");
+    assert.equal(queuedBeforeStart.sequence, 0);
+    assert.equal(queuedBeforeStart.startedAt, null);
+    assert.equal(queuedBeforeStart.cancelRequested, false);
+    const { branchIds: _branchIds, ...queuedStart } = event(thirdSetId, 3, thirdQueuedId, "pending", 1, thirdIds);
+    const earlyStart = await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/events", headers: bridge,
+      payload: { ...queuedStart, branchIndex: 1 } });
+    assert.equal(earlyStart.statusCode, 409);
+    assert.deepEqual(earlyStart.json(), { error: "candidate_branch_cannot_start" });
+    const afterEarlyStartResponse = await thirdStatus();
+    assert.equal(afterEarlyStartResponse.statusCode, 200);
+    assert.deepEqual(afterEarlyStartResponse.json(), beforeCancel);
     assert.equal((await app.inject({ method: "POST", url: "/api/pi/sessions/candidates/cancel", headers: browser,
       payload: { pairingId, pairEpoch, setId: thirdSetId, setGeneration: 3, branchId: thirdQueuedId } })).statusCode, 204);
     const afterCancelResponse = await thirdStatus();
