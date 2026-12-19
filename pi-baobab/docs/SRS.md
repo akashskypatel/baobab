@@ -3240,6 +3240,8 @@ Training worker coalesced terminal fixture (supporting synthetic transport evide
 
 Training worker stale-attempt fixture (supporting synthetic transport evidence only; no requirement promotion): at `7e24923`, `training-worker-stale-attempt.check.ts` blob `4a191004af80e05e372e06c021e34001462d1c8c` is pinned to transport `0aa701df4d23ff49d8a127c5e05847b375d18d0a` and protocol `49cc146a13b9754a3d02438ad822e6d089bdba42`. Worker reports one Bun run, exit 0, empty streams, normal exit, and matching pins. An old-attempt completion is ignored without advancing sequence; current progress is accepted at that same sequence in a synthetic running session. No spawned worker, live training, or qualification is established.
 
+Explicit-missing evaluation metric fixture (supporting synthetic input-validation evidence only; no requirement promotion): at `a1be30b`, `evaluation-acceptance-guard.check.ts` blob `3d7c92b6e54587a4dbd23e939d78029b7210628b` adds one case where a present candidate metric with `status: 'missing'` and `value: null` blocks the gate as `correctness:missing`; helper `9d21d70591f72c83bbde8cf2280f1de30e18a3a1` is unchanged. Worker reports Bun exit 0, empty complete streams, normal termination, and matching pre/post pins. This is synthetic input-validation evidence only; it does not establish actual criteria, provenance, evaluation acceptance, or FV completion.
+
 # 22. Implementation and Maintenance Constraints
 
 **MNT-001 — Requirement-driven implementation**
