@@ -92,6 +92,25 @@ try {
   assert.deepEqual(readdirSync(restoreRoot),['sentinel.bin'], 'row mismatch adds no destination entries');
   assert.deepEqual(readFileSync(join(restoreRoot,'sentinel.bin')),mismatchSentinelBefore, 'destination sentinel remains byte-exact');
   writeFileSync(join(packageRoot,'manifest.json'),manifestBytes);
+  // A closed artifact directory cannot contain an undeclared extra file.
+  const extraBlob = join(packageRoot,'blobs',FIXTURE_LINEAGE.projectId,artifacts[0].fileId,'extra.txt');
+  const extraBytes = Buffer.from('unlisted fixture blob');
+  writeFileSync(extraBlob,extraBytes,{flag:'wx'});
+  const extraManifestBefore = readFileSync(join(packageRoot,'manifest.json'));
+  const extraDbBefore = readFileSync(dbPath);
+  const declaredBlobsBefore = artifacts.map(a => readFileSync(join(packageRoot,a.artifactPath)));
+  const extraSentinelBefore = readFileSync(join(restoreRoot,'sentinel.bin'));
+  assert.deepEqual(restoreSynthetic(input), {
+    status:'rejected', postPublishVerification:null, error:'Error: unexpected-package-entry',
+  }, 'unlisted artifact entry is rejected before staging');
+  assert.deepEqual(readFileSync(join(packageRoot,'manifest.json')),extraManifestBefore, 'manifest remains byte-exact');
+  assert.deepEqual(readFileSync(dbPath),extraDbBefore, 'source DB remains byte-exact');
+  artifacts.forEach((a,i) => assert.deepEqual(readFileSync(join(packageRoot,a.artifactPath)),declaredBlobsBefore[i],
+    'declared blob remains byte-exact'));
+  assert.deepEqual(readFileSync(extraBlob),extraBytes, 'unlisted fixture file remains byte-exact');
+  assert.deepEqual(readdirSync(restoreRoot),['sentinel.bin'], 'no destination entry or stage is created');
+  assert.deepEqual(readFileSync(join(restoreRoot,'sentinel.bin')),extraSentinelBefore, 'sentinel remains byte-exact');
+  unlinkSync(extraBlob);
   writeFileSync(join(packageRoot,'db','baobab.db-wal'),Buffer.from('sidecar'));
   assert.equal(restoreSynthetic(input).status,'rejected');
   unlinkSync(join(packageRoot,'db','baobab.db-wal'));
